@@ -554,7 +554,7 @@ async function callProviderTurn(
     system: systemPrompt,
     messages,
     ...(useClaudeThinking
-      ? { thinking: { type: 'enabled', budget_tokens: effort === 'low' ? 1024 : effort === 'medium' ? 2048 : 4096 } }
+      ? { thinking: { type: 'enabled', budget_tokens: Math.min(effort === 'low' ? 1024 : effort === 'medium' ? 2048 : 4096, (maxTokens ?? 8192) - 1) } }
       : { ...(temp !== undefined ? { temperature: temp } : {}), ...(topP !== undefined ? { top_p: topP } : {}) }),
     ...(tools.length ? {
       tools: tools.map(t => ({ name: t.name, description: t.description, input_schema: t.parameters })),

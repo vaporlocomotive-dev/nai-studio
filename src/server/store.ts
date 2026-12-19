@@ -302,7 +302,7 @@ export class Store {
   saveLlmRun(run: LlmRunState) {
     this.db.prepare('INSERT INTO llm_runs(id,started_at,value) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET started_at=excluded.started_at, value=excluded.value')
       .run(run.id, run.startedAt, JSON.stringify(run));
-    const oldRows = this.db.prepare('SELECT id FROM llm_runs ORDER BY started_at DESC, rowid DESC LIMIT -1 OFFSET 30').all() as { id: string }[];
+    const oldRows = this.db.prepare('SELECT id FROM llm_runs WHERE id != ? ORDER BY started_at DESC, rowid DESC LIMIT -1 OFFSET 29').all(run.id) as { id: string }[];
     for (const row of oldRows) this.db.prepare('DELETE FROM llm_runs WHERE id=?').run(row.id);
     return run;
   }
