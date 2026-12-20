@@ -274,7 +274,9 @@ function importPNG(buffer: Buffer, result: ImportResult, source: string) {
 function importArchive(files: Archive, result: ImportResult, source: string) {
   for (const name of ['_folder.json', '_backup.json', '_manifest.json']) {
     const entry = files.get(name); if (!entry) continue;
-    const manifest = object(json(entry));
+    let manifest: JsonObject | undefined;
+    try { manifest = object(json(entry)); }
+    catch (error) { warn(result, `${name}: 백업 메타데이터를 읽지 못했습니다 (${(error as Error).message}).`); continue; }
     if (typeof manifest?.version === 'number' && manifest.version > 1) throw new Error(`지원하지 않는 SDStudio 백업 버전입니다: ${manifest.version}`);
     const known = ['sdstudio-folder-backup', 'sdstudio-full-backup', 'sdstudio-global-presets'];
     if (!known.includes(str(manifest?.type))) warn(result, `${name}: 지원하지 않는 백업 유형 ${str(manifest?.type)}입니다. 인식 가능한 프로젝트만 확인합니다.`);
