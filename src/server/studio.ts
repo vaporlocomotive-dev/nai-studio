@@ -839,7 +839,7 @@ export class Studio {
     });
     // Preserve the original import separately; imports never mutate the active style or execute jobs.
     if(destination)this.folder(destination);
-    const keepRawArchive=prepared.length>0||result.styles.length>0;
+    const keepRawArchive=!result.skipRawArchive&&(prepared.length>0||result.styles.length>0);
     const baseImportName=(filename.replaceAll('\\','/').split('/').pop()||'import').replace(/[^\p{L}\p{N}._ -]/gu,'_').slice(0,120)||'import';
     const importPath=resolveInsideDir(this.store.importsDir,`${id()}-${baseImportName}`);
     if(keepRawArchive)await writeFile(importPath,buffer,{flag:'wx'});

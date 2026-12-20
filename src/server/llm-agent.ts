@@ -1115,6 +1115,23 @@ export class LlmAgentManager {
     return { ok: true as const, keptRunning: runningIds.length };
   }
 
+  resetForReplace(studio: Studio) {
+    for (const [runId, entry] of this.runs.entries()) {
+      this.deletedRunIds.add(runId);
+      entry.abort.abort();
+      this.runs.delete(runId);
+    }
+    for (const saved of studio.store.listLlmRuns(100)) {
+      this.deletedRunIds.add(saved.id);
+    }
+    while (this.deletedRunIds.size > 200) {
+      const oldest = this.deletedRunIds.values().next().value;
+      if (!oldest) break;
+      this.deletedRunIds.delete(oldest);
+    }
+    studio.store.clearLlmRuns([]);
+  }
+
   async testProfile(studio: Studio, profileId: string) {
     const profile = studio.store.getLlmProfile(profileId);
     if (!profile) throw new StudioError('AI API 프로필을 찾을 수 없습니다.', 404);

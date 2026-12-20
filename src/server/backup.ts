@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import { copyFile, lstat, mkdir, open, readdir, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises';
+import { constants as fsConstants, existsSync } from 'node:fs';
+import { copyFile, lstat, mkdir, open, readdir, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { Writable } from 'node:stream';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
@@ -21,7 +21,7 @@ import {
 import { DEFAULT_GUIDE_MODULES } from './design-workflow.js';
 import { validateLlmBaseUrlError, type LlmAgentManager } from './llm-agent.js';
 import { ALLOWED_IMAGE_EXTENSIONS, UUID_PATTERN, assertNoSymlinkInSubpathSync, assertRealFileInsideDir, resolveInsideDir } from './path-safety.js';
-import { loadBuiltinRisuPreset } from './risup.js';
+import { BUILTIN_RISU_PRESET_ID, loadBuiltinRisuPreset } from './risup.js';
 import { now } from './store.js';
 import { Studio, StudioError } from './studio.js';
 import { modelSchema, referenceSchema, settingsSchema, styleGenerationSchema } from './validation.js';
@@ -34,6 +34,7 @@ const MAX_MANIFEST_BYTES = 64 * 1024 * 1024;
 const MAX_ASSET_BYTES = 32 * 1024 * 1024;
 const MAX_ZIP_ENTRIES = 50_000;
 const MAX_COMPRESSION_RATIO = 100;
+const DEFAULT_GUIDE_MODULE_IDS = new Set(DEFAULT_GUIDE_MODULES.map(m => m.id));
 
 const crcTable = Uint32Array.from({ length: 256 }, (_, index) => {
   let value = index;
@@ -399,7 +400,12 @@ const risuPresetBackupSchema = z.looseObject({
   enabled: z.boolean(),
   controls: z.array(z.record(z.string(), z.unknown())).max(1000),
   variables: z.record(z.string().max(160), z.string().max(20_000)),
-  blocks: z.array(z.record(z.string(), z.unknown())).max(5000),
+  blocks: z.array(z.looseObject({
+    type: z.string().max(100),
+    role: z.string().max(100).optional(),
+    name: z.string().max(500).optional(),
+    text: z.string().max(200_000).optional(),
+  })).max(5000),
   createdAt: z.string().max(100),
   updatedAt: z.string().max(100),
 });
@@ -690,7 +696,17 @@ export async function exportStudioBackup(
   async function* generateEntries(): AsyncIterable<{ name: string; data: Buffer; compress?: boolean }> {
     yield { name: 'studio-backup.json', data: manifestBuf, compress: true };
     for (const asset of exportAssets) {
-      const data = await readFile(asset.diskPath);
+      const fh = await open(asset.diskPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
+      let data: Buffer;
+      try {
+        const st = await fh.stat();
+        if (!st.isFile() || st.size > MAX_ASSET_BYTES) {
+          throw new StudioError(`백업할 이미지 파일이 허용 범위를 벗어났습니다: ${asset.filename}`);
+        }
+        data = await fh.readFile();
+      } finally {
+        await fh.close();
+      }
       yield { name: asset.archivePath, data, compress: false };
     }
   }
@@ -843,11 +859,7 @@ export async function restoreStudioBackup(
     studio.pause();
     if (options.mode === 'replace') {
       studio.clearJobs({ scope: 'active' });
-      if (options.llmAgent) {
-        for (const run of options.llmAgent.listRuns(studio)) {
-          if (run.status === 'running') options.llmAgent.cancelRun(studio, run.id);
-        }
-      }
+      options.llmAgent?.resetForReplace(studio);
     }
 
     const applySecrets = Boolean(manifest.includesSecrets && options.restoreSecrets !== false);
@@ -876,16 +888,16 @@ export async function restoreStudioBackup(
           }
           backedUpExisting.push({ original: file.dest, backup: backupPath });
         }
+        writtenFiles.push(file.dest);
         try {
           await rename(file.src, file.dest);
         } catch (err) {
           if ((err as NodeJS.ErrnoException).code === 'EXDEV') {
-            await copyFile(file.src, file.dest);
+            await copyFile(file.src, file.dest, fsConstants.COPYFILE_EXCL);
           } else {
             throw err;
           }
         }
-        writtenFiles.push(file.dest);
       }
 
       store.transaction(() => {
@@ -905,23 +917,26 @@ export async function restoreStudioBackup(
 
           store.setMeta('settings', validatedSettings);
           for (const st of manifest.styles) store.put('styles', normalizeStylePreset(st));
-          for (const mod of manifest.modules) store.put<GuideModule>('modules', mod as unknown as GuideModule);
+          for (const mod of manifest.modules) {
+            store.put<GuideModule>('modules', { ...(mod as unknown as GuideModule), builtin: DEFAULT_GUIDE_MODULE_IDS.has(mod.id) });
+          }
 
           let seenEnabledRisu = false;
           for (const rp of manifest.risuPresets) {
             const enabled = rp.enabled && !seenEnabledRisu;
             if (enabled) seenEnabledRisu = true;
-            store.putRisuPreset({ ...(rp as unknown as RisuPromptPreset), enabled });
+            store.putRisuPreset({ ...(rp as unknown as RisuPromptPreset), builtin: rp.id === BUILTIN_RISU_PRESET_ID, enabled });
           }
 
           let seenDefaultLlm = false;
           for (const lp of manifest.llmProfiles) {
             const isDefault = lp.isDefault && !seenDefaultLlm;
             if (isDefault) seenDefaultLlm = true;
+            const { apiKey, ...restProfile } = lp;
             const profileInput: LlmProfile & { apiKey?: string } = {
-              ...(lp as unknown as LlmProfile),
+              ...(restProfile as unknown as LlmProfile),
               isDefault,
-              ...(applySecrets && typeof lp.apiKey === 'string' ? { apiKey: lp.apiKey } : {}),
+              ...(applySecrets && typeof apiKey === 'string' ? { apiKey } : {}),
             };
             const prevUrl = prevLlmOrigins.get(lp.id);
             const fallbackKey = prevUrl && sameOrigin(lp.baseUrl, prevUrl) ? prevLlmKeys.get(lp.id) : undefined;
@@ -977,6 +992,7 @@ export async function restoreStudioBackup(
 
           for (const snap of manifest.snapshots) {
             if (!restoredProjectIds.has(snap.projectId)) continue;
+            if (store.getSnapshot(snap.id)) continue;
             const projAssets = assetsByProject.get(snap.projectId) ?? new Set<string>();
             const folderId = snap.folderId && validFolderIds.has(snap.folderId) ? snap.folderId : null;
             const stylePresetId = snap.project.stylePresetId && validStyleIds.has(snap.project.stylePresetId) ? snap.project.stylePresetId : null;
@@ -994,7 +1010,9 @@ export async function restoreStudioBackup(
           if (applySettings) {
             store.setMeta('settings', validatedSettings);
             for (const st of manifest.styles) store.put('styles', normalizeStylePreset(st));
-            for (const mod of manifest.modules) store.put<GuideModule>('modules', mod as unknown as GuideModule);
+            for (const mod of manifest.modules) {
+              store.put<GuideModule>('modules', { ...(mod as unknown as GuideModule), builtin: DEFAULT_GUIDE_MODULE_IDS.has(mod.id) });
+            }
 
             const backedEnabled = manifest.risuPresets.find(rp => rp.enabled);
             if (backedEnabled) {
@@ -1006,20 +1024,20 @@ export async function restoreStudioBackup(
             for (const rp of manifest.risuPresets) {
               const enabled = rp.enabled && !seenEnabled;
               if (enabled) seenEnabled = true;
-              store.putRisuPreset({ ...(rp as unknown as RisuPromptPreset), enabled });
+              store.putRisuPreset({ ...(rp as unknown as RisuPromptPreset), builtin: rp.id === BUILTIN_RISU_PRESET_ID, enabled });
             }
           } else {
             for (const st of manifest.styles) {
               if (!store.get<StylePreset>('styles', st.id)) store.put('styles', normalizeStylePreset(st));
             }
             for (const mod of manifest.modules) {
-              if (!mod.builtin && !store.get<GuideModule>('modules', mod.id)) {
-                store.put<GuideModule>('modules', mod as unknown as GuideModule);
+              if (!DEFAULT_GUIDE_MODULE_IDS.has(mod.id) && !store.get<GuideModule>('modules', mod.id)) {
+                store.put<GuideModule>('modules', { ...(mod as unknown as GuideModule), builtin: false });
               }
             }
             for (const rp of manifest.risuPresets) {
               if (!store.getRisuPreset(rp.id)) {
-                store.putRisuPreset({ ...(rp as unknown as RisuPromptPreset), enabled: false });
+                store.putRisuPreset({ ...(rp as unknown as RisuPromptPreset), builtin: rp.id === BUILTIN_RISU_PRESET_ID, enabled: false });
               }
             }
           }
@@ -1034,10 +1052,11 @@ export async function restoreStudioBackup(
               ? existingProfile.isDefault
               : (!hasDefaultLlm && lp.isDefault);
             if (!existingProfile && isDefault) hasDefaultLlm = true;
+            const { apiKey, ...restProfile } = lp;
             const profileInput: LlmProfile & { apiKey?: string } = {
-              ...(lp as unknown as LlmProfile),
+              ...(restProfile as unknown as LlmProfile),
               isDefault,
-              ...(applySecrets && typeof lp.apiKey === 'string' ? { apiKey: lp.apiKey } : {}),
+              ...(applySecrets && typeof apiKey === 'string' ? { apiKey } : {}),
             };
             store.restoreLlmProfile(profileInput, true);
           }
@@ -1202,7 +1221,7 @@ export async function restoreStudioBackup(
       mode: options.mode,
       includesSecrets: manifest.includesSecrets,
       appliedSecrets: applySecrets,
-      theme: manifest.theme ?? null,
+      theme: applySettings ? (manifest.theme ?? null) : null,
       restoredSettings: applySettings ? store.settings : null,
       counts: {
         folders: manifest.folders.length,

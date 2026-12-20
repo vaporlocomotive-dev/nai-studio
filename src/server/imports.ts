@@ -23,7 +23,7 @@ export interface ImportedProject {
   name: string; exportName?: string; sheet: string; characterTags?: string; characterNaturalLanguage?: string; negativeTags?: string;
   design?: CharacterDesign; presets?: ImportedPreset[]; images?: ImportedImage[]; references?: unknown[]; source?: string; raw?: unknown;
 }
-export interface ImportResult { projects: ImportedProject[]; styles: Array<Omit<StylePreset, 'id'>>; warnings: string[] }
+export interface ImportResult { projects: ImportedProject[]; styles: Array<Omit<StylePreset, 'id'>>; warnings: string[]; skipRawArchive?: boolean }
 export interface ImportLimits { inputBytes: number; unpackedBytes: number; entries: number; projects: number; metadataBytes: number }
 export const IMPORT_LIMITS: Readonly<ImportLimits> = {
   inputBytes: 200 * 1024 * 1024, unpackedBytes: 500 * 1024 * 1024,
@@ -356,6 +356,8 @@ function importNyoruStylePreset(raw: JsonObject, result: ImportResult, source: s
 function importNyoruStudioBackupArchive(files: Archive, result: ImportResult, source: string) {
   const manifest = object(json(files.get('studio-backup.json')!));
   if (!manifest || str(manifest.format) !== 'nyoru-studio-backup') return false;
+  // Never persist raw full-backup ZIPs in data/imports/ because they may contain plaintext secrets.
+  result.skipRawArchive = true;
 
   for (const rawStyle of array(manifest.styles)) {
     const st = object(rawStyle);
@@ -368,19 +370,32 @@ function importNyoruStudioBackupArchive(files: Archive, result: ImportResult, so
     if (!asset) continue;
     const aid = str(asset.id);
     const buf = files.get(str(asset.archivePath));
-    if (aid && buf) assetsById.set(aid, { meta: asset, buffer: buf });
+    if (aid && buf && !assetsById.has(aid)) assetsById.set(aid, { meta: asset, buffer: buf });
   }
+
+  let totalEmittedBytes = 0;
+  const emitImage = (aid: string, assetEntry: { meta: JsonObject; buffer: Buffer }, pid: string, seenAssets: Set<string>, image: ImportedImage, images: ImportedImage[]) => {
+    if (!pid || seenAssets.has(aid) || str(assetEntry.meta.projectId) !== pid) return;
+    totalEmittedBytes += assetEntry.buffer.length;
+    if (totalEmittedBytes > IMPORT_LIMITS.unpackedBytes) {
+      throw new Error('백업 이미지 총 용량이 허용 한도를 초과했습니다.');
+    }
+    seenAssets.add(aid);
+    images.push(image);
+  };
 
   for (const rawProj of array(manifest.projects)) {
     const p = object(rawProj);
     if (!p || !str(p.name)) continue;
     const pid = str(p.id);
-    const presets = array(p.presets).map(object).filter((x): x is JsonObject => !!x && !!str(x.key)).map(extractNyoruPreset);
+    const rawPresets = array(p.presets).slice(0, 500);
+    const rawRefs = array(p.references).slice(0, 16);
+    const presets = rawPresets.map(object).filter((x): x is JsonObject => !!x && !!str(x.key)).map(extractNyoruPreset);
     const presetKeyById = new Map<string, string>();
     const images: ImportedImage[] = [];
     const seenAssets = new Set<string>();
 
-    for (const rawPreset of array(p.presets)) {
+    for (const rawPreset of rawPresets) {
       const pr = object(rawPreset);
       if (!pr) continue;
       const prId = str(pr.id);
@@ -389,43 +404,40 @@ function importNyoruStudioBackupArchive(files: Archive, result: ImportResult, so
       const resId = str(pr.resultAssetId);
       const assetEntry = resId ? assetsById.get(resId) : undefined;
       if (assetEntry && prKey) {
-        seenAssets.add(resId);
         const k = str(assetEntry.meta.kind);
-        images.push({
+        emitImage(resId, assetEntry, pid, seenAssets, {
           filename: str(assetEntry.meta.filename) || `${prKey}.png`,
           buffer: assetEntry.buffer,
           presetKey: prKey,
           kind: k === 'generated' || k === 'edited' ? k : 'imported',
           select: true,
-        });
+        }, images);
       }
     }
 
-    for (const rawRef of array(p.references)) {
+    for (const rawRef of rawRefs) {
       const ref = object(rawRef);
       if (!ref) continue;
       const aid = str(ref.assetId);
       const assetEntry = aid ? assetsById.get(aid) : undefined;
       if (!assetEntry) continue;
-      seenAssets.add(aid);
-      images.push({
+      emitImage(aid, assetEntry, pid, seenAssets, {
         filename: str(assetEntry.meta.filename) || 'reference.png',
         buffer: assetEntry.buffer,
         kind: 'reference',
         refMeta: normalizeRefMeta(ref),
-      });
+      }, images);
     }
 
     for (const [aid, assetEntry] of assetsById) {
-      if (seenAssets.has(aid) || str(assetEntry.meta.projectId) !== pid) continue;
       const k = str(assetEntry.meta.kind);
-      images.push({
+      emitImage(aid, assetEntry, pid, seenAssets, {
         filename: str(assetEntry.meta.filename) || 'history.png',
         buffer: assetEntry.buffer,
         presetKey: presetKeyById.get(str(assetEntry.meta.presetId)),
         kind: k === 'generated' || k === 'edited' || k === 'reference' ? k : 'imported',
         select: false,
-      });
+      }, images);
     }
 
     pushProject(result, {
@@ -542,7 +554,7 @@ function importArchive(files: Archive, result: ImportResult, source: string) {
         return;
       }
     } catch (error) {
-      if (result.projects.length >= IMPORT_LIMITS.projects) throw error;
+      if (result.skipRawArchive || result.projects.length >= IMPORT_LIMITS.projects) throw error;
       warn(result, `studio-backup.json: ${(error as Error).message}`);
     }
   }

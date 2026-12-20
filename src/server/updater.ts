@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { closeSync, constants as fsConstants, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import type { UpdateCheckResult } from '../shared/types.js';
 import { assertNoSymlinkInSubpathSync, resolveInsideDir } from './path-safety.js';
@@ -21,6 +21,28 @@ export function normalizeGithubRepo(raw?: string): string {
 }
 
 const TRUSTED_GITHUB_DOWNLOAD_HOSTS = ['github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com'] as const;
+const MAX_REDIRECT_HOPS = 5;
+
+function assertTrustedGithubApiUrl(rawUrl: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error('신뢰할 수 없는 업데이트 확인 주소입니다.');
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    parsed.protocol !== 'https:' ||
+    parsed.port !== '' ||
+    parsed.username ||
+    parsed.password ||
+    host !== 'api.github.com' ||
+    !(parsed.pathname.startsWith('/repos/') || parsed.pathname.startsWith('/repositories/'))
+  ) {
+    throw new Error('신뢰할 수 없는 업데이트 확인 주소입니다.');
+  }
+  return parsed;
+}
 
 function assertTrustedGithubDownloadUrl(rawUrl: string): URL {
   let parsed: URL;
@@ -32,6 +54,7 @@ function assertTrustedGithubDownloadUrl(rawUrl: string): URL {
   const host = parsed.hostname.toLowerCase();
   if (
     parsed.protocol !== 'https:' ||
+    parsed.port !== '' ||
     parsed.username ||
     parsed.password ||
     !TRUSTED_GITHUB_DOWNLOAD_HOSTS.some(h => host === h || host.endsWith(`.${h}`))
@@ -39,6 +62,32 @@ function assertTrustedGithubDownloadUrl(rawUrl: string): URL {
     throw new Error('신뢰할 수 없는 다운로드 주소입니다.');
   }
   return parsed;
+}
+
+async function fetchWithSafeRedirects(
+  initialUrl: URL,
+  init: { headers: Record<string, string>; signal: AbortSignal },
+  validateUrl: (rawUrl: string) => URL,
+  messages: { emptyLocation: string; tooManyRedirects: string },
+  maxHops = MAX_REDIRECT_HOPS,
+): Promise<Response> {
+  let currentUrl = initialUrl;
+  for (let hops = 0; hops <= maxHops; hops++) {
+    const res = await fetch(currentUrl.href, {
+      ...init,
+      redirect: 'manual',
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location');
+      await res.body?.cancel().catch(() => {});
+      if (!location) throw new Error(messages.emptyLocation);
+      if (hops === maxHops) throw new Error(messages.tooManyRedirects);
+      currentUrl = validateUrl(new URL(location, currentUrl).href);
+      continue;
+    }
+    return res;
+  }
+  throw new Error(messages.tooManyRedirects);
 }
 
 function parseSemver(v: string): [number, number, number] | null {
@@ -79,11 +128,18 @@ export async function checkGithubUpdate(rootDir: string, configuredRepo?: string
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 6000);
     try {
-      const res = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
-        headers: { 'Accept': 'application/vnd.github+json', 'User-Agent': `NAI-Studio/${currentVersion}` },
-        redirect: 'error',
-        signal: controller.signal,
-      });
+      const res = await fetchWithSafeRedirects(
+        assertTrustedGithubApiUrl(`https://api.github.com/repos/${repo}/releases/latest`),
+        {
+          headers: { 'Accept': 'application/vnd.github+json', 'User-Agent': `NAI-Studio/${currentVersion}` },
+          signal: controller.signal,
+        },
+        assertTrustedGithubApiUrl,
+        {
+          emptyLocation: '업데이트 확인 리다이렉트 주소가 비어 있습니다.',
+          tooManyRedirects: '업데이트 확인 리다이렉트 횟수가 너무 많습니다.',
+        },
+      );
       if (res.status === 404) {
         const empty = { configured: true, repo, currentVersion, latestVersion: null, updateAvailable: false, releaseUrl: `https://github.com/${repo}/releases`, releaseNotes: null, publishedAt: null, zipAssetUrl: null };
         cached = { repo, at: Date.now(), result: empty };
@@ -180,7 +236,14 @@ export function applyUpdateZipBuffer(zipBuffer: Buffer, rootDir: string): number
   for (const { dest, data } of prepared) {
     assertNoSymlinkInSubpathSync(rootDir, dest);
     mkdirSync(path.dirname(dest), { recursive: true });
-    writeFileSync(dest, data);
+    assertNoSymlinkInSubpathSync(rootDir, dest);
+    const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | (fsConstants.O_NOFOLLOW ?? 0);
+    const fd = openSync(dest, flags, 0o666);
+    try {
+      writeFileSync(fd, data);
+    } finally {
+      closeSync(fd);
+    }
   }
   return prepared.length;
 }
@@ -189,29 +252,24 @@ export async function applyGithubUpdate(rootDir: string, configuredRepo?: string
   const info = await checkGithubUpdate(rootDir, configuredRepo, true);
   if (!info.updateAvailable || !info.latestVersion) throw new Error('적용할 새 업데이트가 없습니다.');
   if (!info.zipAssetUrl) throw new Error('Release에 배포용 .zip 파일이 첨부되어 있지 않습니다. GitHub 페이지에서 직접 내려받아 주세요.');
-  let currentUrl = assertTrustedGithubDownloadUrl(info.zipAssetUrl);
+  const currentUrl = assertTrustedGithubDownloadUrl(info.zipAssetUrl);
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 30000);
   let zipBuffer: Buffer;
   try {
-    let res: Response | undefined;
-    for (let hops = 0; hops < 5; hops++) {
-      res = await fetch(currentUrl.href, {
+    const res = await fetchWithSafeRedirects(
+      currentUrl,
+      {
         headers: { 'User-Agent': 'NAI-Studio-Updater' },
-        redirect: 'manual',
         signal: controller.signal,
-      });
-      if (res.status >= 300 && res.status < 400) {
-        const location = res.headers.get('location');
-        await res.body?.cancel().catch(() => {});
-        if (!location) throw new Error('업데이트 다운로드 리다이렉트 주소가 비어 있습니다.');
-        currentUrl = assertTrustedGithubDownloadUrl(new URL(location, currentUrl).href);
-        continue;
-      }
-      break;
-    }
-    if (!res || (res.status >= 300 && res.status < 400)) throw new Error('업데이트 다운로드 리다이렉트 횟수가 너무 많습니다.');
+      },
+      assertTrustedGithubDownloadUrl,
+      {
+        emptyLocation: '업데이트 다운로드 리다이렉트 주소가 비어 있습니다.',
+        tooManyRedirects: '업데이트 다운로드 리다이렉트 횟수가 너무 많습니다.',
+      },
+    );
     if (!res.ok) throw new Error(`업데이트 파일 다운로드 실패 (${res.status})`);
     zipBuffer = await readLimitedBuffer(res, 30 * 1024 * 1024);
   } finally {

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { once } from 'node:events';
+import { randomBytes } from 'node:crypto';
 import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,9 +9,10 @@ import type { AddressInfo } from 'node:net';
 import AdmZip from 'adm-zip';
 import sharp from 'sharp';
 import { createApp } from '../src/server/index.js';
+import { LlmAgentManager } from '../src/server/llm-agent.js';
 import { Store } from '../src/server/store.js';
 import { Studio } from '../src/server/studio.js';
-import type { Asset, Project, ProjectFolder, StylePreset } from '../src/shared/types.js';
+import { DEFAULT_SETTINGS, type Asset, type Project, type ProjectFolder, type StylePreset } from '../src/shared/types.js';
 import { mechanicalPlan } from './helpers.js';
 
 const automationToken = 'backup-test-automation-secret-never-real';
@@ -474,4 +476,314 @@ test('folder full-backup ZIP exports and restores via /api/import with design, p
   assert.equal(restored.references[0]!.mode, 'outfit');
   assert.equal(restored.references[0]!.strength, 2.0);
   assert.deepEqual(await readFile(dst.studio.assetPath(restored.references[0]!.assetId)), refPng);
+});
+
+test('restore hardening: secret stripping, llmAgent reset, builtin spoofing, blocks validation, duplicate snapshots, theme gating, and concurrency lock', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'nai-backup-harden-'));
+  const store = new Store(dir, Buffer.alloc(32, 33));
+  const studio = new Studio(store, { startWorker: false });
+  const llmAgent = new LlmAgentManager({ retryDelaysMs: [5] });
+  const server = createApp(studio, { automationToken, llmAgent }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  t.after(async () => {
+    await new Promise<void>((resolve, reject) => { server.close(err => err ? reject(err) : resolve()); server.closeAllConnections(); });
+    await studio.close();
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const { csrfToken } = await (await fetch(`${base}/api/session`)).json() as { csrfToken: string };
+  const restoreZip = async (buf: Buffer, headers: Record<string, string> = {}) => fetch(`${base}/api/backup/restore`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/zip', 'x-studio-csrf': csrfToken, ...headers },
+    body: new Uint8Array(buf),
+  });
+  const makeZip = (manifest: Record<string, unknown>) => {
+    const z = new AdmZip();
+    z.addFile('studio-backup.json', Buffer.from(JSON.stringify(manifest), 'utf8'));
+    return z.toBuffer();
+  };
+
+  const ts = new Date().toISOString();
+  const existingProfile = store.restoreLlmProfile({
+    id: 'shared-prof',
+    name: 'LocalOpenAI',
+    provider: 'openai-compatible',
+    baseUrl: 'https://api.openai.com/v1',
+    model: 'gpt-4.1',
+    keyHint: '(키 없음)',
+    maxTurns: 4,
+    isDefault: true,
+    createdAt: ts,
+    updatedAt: ts,
+    apiKey: 'sk-local-keep-9999',
+  });
+  assert.equal(store.llmApiKey(existingProfile.id), 'sk-local-keep-9999');
+
+  const proj = studio.createProject({ name: 'DupSnap', sheet: 'test' });
+  const snap = {
+    id: 'dup-snap-1',
+    projectId: proj.id,
+    folderId: null,
+    batchId: null,
+    source: 'checkpoint',
+    label: '중복 테스트',
+    createdAt: ts,
+    project: { ...proj, presets: proj.presets, references: [] },
+  };
+
+  // Start a slow in-memory LLM run so replace must abort and purge it without resurrection
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const u = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (u.startsWith(base)) return origFetch(input, init);
+    return await new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+    });
+  }) as typeof fetch;
+  t.after(() => { globalThis.fetch = origFetch; });
+  const liveRun = llmAgent.startRun(studio, { profileId: existingProfile.id, mode: 'chat', instruction: 'wait forever' });
+  assert.equal(llmAgent.listRuns(studio).length, 1);
+
+  // 1. Replace with x-restore-secrets: 0 must NOT overwrite local API key,
+  //    must tolerate duplicate snapshot IDs, strip spoofed builtin:true, and clear llmAgent runs
+  const replaceZip = makeZip({
+    format: 'nyoru-studio-backup',
+    version: 1,
+    createdAt: ts,
+    includesSecrets: true,
+    theme: 'warm',
+    settings: DEFAULT_SETTINGS,
+    styles: [],
+    modules: [{ id: 'fake-mod', name: 'Spoof', description: '', content: 'x', enabled: true, builtin: true, createdAt: ts, updatedAt: ts }],
+    risuPresets: [{ id: 'fake-risu', name: 'SpoofRisu', builtin: true, enabled: true, controls: [], variables: {}, blocks: [{ type: 'plain', role: 'system', text: 'ok' }], createdAt: ts, updatedAt: ts }],
+    llmProfiles: [{
+      id: 'shared-prof',
+      name: 'LocalOpenAI',
+      provider: 'openai-compatible',
+      baseUrl: 'https://api.openai.com/v1',
+      model: 'gpt-4.1',
+      keyHint: '••••1111',
+      maxTurns: 4,
+      isDefault: true,
+      createdAt: ts,
+      updatedAt: ts,
+      apiKey: 'sk-backup-must-ignore-1111',
+    }],
+    folders: [],
+    projects: [proj],
+    assets: [],
+    snapshots: [snap, snap],
+  });
+  const repRes = await restoreZip(replaceZip, { 'x-restore-mode': 'replace', 'x-restore-secrets': '0' });
+  assert.equal(repRes.status, 200, await repRes.clone().text());
+  const repBody = await repRes.json() as { appliedSecrets: boolean; theme: string | null };
+  assert.equal(repBody.appliedSecrets, false);
+  assert.equal(repBody.theme, 'warm');
+  assert.equal(store.llmApiKey('shared-prof'), 'sk-local-keep-9999');
+  assert.equal(store.get<{ builtin?: boolean }>('modules', 'fake-mod')?.builtin, false);
+  assert.equal(store.getRisuPreset('fake-risu')?.builtin, false);
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(llmAgent.listRuns(studio).length, 0);
+  assert.equal(store.getLlmRun(liveRun.id), undefined);
+
+  // 2. Merge with applySettings:false and includesSecrets:false carrying smuggled apiKey must drop apiKey and return theme:null
+  const mergeZip = makeZip({
+    format: 'nyoru-studio-backup',
+    version: 1,
+    createdAt: ts,
+    includesSecrets: false,
+    theme: 'dark',
+    settings: DEFAULT_SETTINGS,
+    styles: [],
+    modules: [],
+    risuPresets: [],
+    llmProfiles: [{
+      id: 'smuggled-prof',
+      name: 'Smuggled',
+      provider: 'openai-compatible',
+      baseUrl: 'https://api.smuggled.example/v1',
+      model: 'gpt-test',
+      keyHint: '••••0000',
+      maxTurns: 4,
+      isDefault: false,
+      createdAt: ts,
+      updatedAt: ts,
+      apiKey: 'sk-smuggled-must-not-store',
+    }],
+    folders: [],
+    projects: [],
+    assets: [],
+    snapshots: [],
+  });
+  const mergeRes = await restoreZip(mergeZip, { 'x-restore-mode': 'merge', 'x-restore-settings': '0', 'x-restore-secrets': '1' });
+  assert.equal(mergeRes.status, 200, await mergeRes.clone().text());
+  const mergeBody = await mergeRes.json() as { theme: string | null; appliedSecrets: boolean };
+  assert.equal(mergeBody.appliedSecrets, false);
+  assert.equal(mergeBody.theme, null);
+  assert.equal(store.llmApiKey('smuggled-prof'), '');
+
+  // 3. Non-string risu block text is rejected by schema
+  const badBlocksZip = makeZip({
+    format: 'nyoru-studio-backup',
+    version: 1,
+    createdAt: ts,
+    includesSecrets: false,
+    settings: DEFAULT_SETTINGS,
+    styles: [],
+    modules: [],
+    risuPresets: [{ id: 'bad-risu', name: 'Bad', enabled: false, controls: [], variables: {}, blocks: [{ type: 'plain', role: 'system', text: 123 }], createdAt: ts, updatedAt: ts }],
+    llmProfiles: [],
+    folders: [],
+    projects: [],
+    assets: [],
+    snapshots: [],
+  });
+  assert.equal((await restoreZip(badBlocksZip)).status, 400);
+
+  // 4. Concurrent restore returns 409 Conflict
+  const slowStream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      const bytes = new Uint8Array(mergeZip);
+      const mid = Math.floor(bytes.length / 2);
+      controller.enqueue(bytes.slice(0, mid));
+      setTimeout(() => {
+        controller.enqueue(bytes.slice(mid));
+        controller.close();
+      }, 120);
+    },
+  });
+  const req1 = origFetch(`${base}/api/backup/restore`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/zip', 'x-studio-csrf': csrfToken, 'x-restore-mode': 'merge', 'x-restore-settings': '0' },
+    body: slowStream,
+    duplex: 'half',
+  } as RequestInit);
+  await new Promise(resolve => setTimeout(resolve, 25));
+  const req2 = await restoreZip(mergeZip, { 'x-restore-mode': 'merge', 'x-restore-settings': '0' });
+  assert.equal(req2.status, 409);
+  assert.equal((await req1).status, 200);
+});
+
+test('importing a nyoru-studio-backup ZIP via /api/import skips raw archive persistence and blocks asset amplification', async t => {
+  const dst = await makeStudioServer(t, 44);
+  const png = await sharp({ create: { width: 8, height: 8, channels: 4, background: '#22cc88' } }).png().toBuffer();
+  const foreignPng = await sharp({ create: { width: 8, height: 8, channels: 4, background: '#cc2288' } }).png().toBuffer();
+  const assetId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const foreignAssetId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const ts = new Date().toISOString();
+
+  const z = new AdmZip();
+  z.addFile(`assets/${assetId}.png`, png);
+  z.addFile(`assets/${foreignAssetId}.png`, foreignPng);
+  z.addFile('studio-backup.json', Buffer.from(JSON.stringify({
+    format: 'nyoru-studio-backup',
+    version: 1,
+    createdAt: ts,
+    includesSecrets: true,
+    settings: DEFAULT_SETTINGS,
+    accounts: [{ id: 'acc-1', name: 'Secret', enabled: true, priority: 0, token: 'pst-plaintext-secret-token-9999' }],
+    styles: [],
+    modules: [],
+    risuPresets: [],
+    llmProfiles: [],
+    folders: [],
+    projects: [{
+      id: 'proj-a',
+      name: 'OwnedChar',
+      exportName: 'owned',
+      sheet: 'test',
+      characterTags: '',
+      negativeTags: '',
+      presets: [
+        { id: 'p1', key: 'neutral', label: '평온', prompt: 'smile', negativePrompt: '', enabled: true, resultAssetId: assetId, revision: 1, suppressed: false },
+        { id: 'p2', key: 'happy', label: '기쁨', prompt: 'grin', negativePrompt: '', enabled: true, resultAssetId: assetId, revision: 1, suppressed: false },
+        { id: 'p3', key: 'sad', label: '슬픔', prompt: 'frown', negativePrompt: '', enabled: true, resultAssetId: foreignAssetId, revision: 1, suppressed: false },
+      ],
+      references: [],
+      revision: 1,
+      createdAt: ts,
+      updatedAt: ts,
+    }],
+    assets: [
+      { id: assetId, projectId: 'proj-a', presetId: 'p1', filename: 'a.png', mime: 'image/png', width: 8, height: 8, size: png.length, createdAt: ts, kind: 'generated', url: `/assets-store/${assetId}.png`, archivePath: `assets/${assetId}.png` },
+      { id: foreignAssetId, projectId: 'proj-b', presetId: 'px', filename: 'foreign.png', mime: 'image/png', width: 8, height: 8, size: foreignPng.length, createdAt: ts, kind: 'generated', url: `/assets-store/${foreignAssetId}.png`, archivePath: `assets/${foreignAssetId}.png` },
+    ],
+    snapshots: [],
+  }), 'utf8'));
+
+  const form = new FormData();
+  form.append('files', new Blob([new Uint8Array(z.toBuffer())], { type: 'application/zip' }), 'secret-backup.zip');
+  const res = await fetch(`${dst.base}/api/import`, {
+    method: 'POST',
+    headers: { 'x-studio-csrf': dst.csrfToken },
+    body: form,
+  });
+  assert.equal(res.status, 200);
+  const body = await res.json() as { projects: Project[] };
+  assert.equal(body.projects.length, 1);
+  // Raw backup ZIP containing plaintext secret must NOT be saved in data/imports/
+  const importsFiles = await readdir(dst.store.importsDir);
+  assert.equal(importsFiles.length, 0, `expected no persisted raw archive, got: ${importsFiles.join(', ')}`);
+  // Only the single owned image should be imported (duplicate preset ref & cross-project asset blocked)
+  assert.equal(dst.store.list<Asset>('assets').length, 1);
+
+  // Empty projectId / missing id must not match, and exceeding totalEmittedBytes must reject instead of falling through
+  const bigBuf = randomBytes(6 * 1024 * 1024);
+  const ampId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+  const ampZip = new AdmZip();
+  ampZip.addFile(`assets/${ampId}.png`, bigBuf);
+  const repeatedProjects = Array.from({ length: 90 }, (_, i) => ({
+    id: 'proj-amp',
+    name: `Amp-${i}`,
+    exportName: `amp_${i}`,
+    sheet: 'test',
+    characterTags: '',
+    negativeTags: '',
+    presets: [{ id: 'p1', key: 'neutral', label: '평온', prompt: 'smile', negativePrompt: '', enabled: true, resultAssetId: ampId, revision: 1, suppressed: false }],
+    references: [],
+    revision: 1,
+    createdAt: ts,
+    updatedAt: ts,
+  }));
+  // Also include a project omitting id matching an asset omitting projectId
+  const orphanId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+  ampZip.addFile(`assets/${orphanId}.png`, png);
+  ampZip.addFile('studio-backup.json', Buffer.from(JSON.stringify({
+    format: 'nyoru-studio-backup',
+    version: 1,
+    createdAt: ts,
+    includesSecrets: false,
+    settings: DEFAULT_SETTINGS,
+    styles: [],
+    modules: [],
+    risuPresets: [],
+    llmProfiles: [],
+    folders: [],
+    projects: [
+      { name: 'NoId', exportName: 'noid', sheet: 'test', presets: [{ id: 'p0', key: 'neutral', label: '평온', prompt: 'smile', resultAssetId: orphanId }], references: [] },
+      ...repeatedProjects,
+    ],
+    assets: [
+      { id: orphanId, filename: 'orphan.png', mime: 'image/png', width: 8, height: 8, size: png.length, createdAt: ts, kind: 'generated', url: `/assets-store/${orphanId}.png`, archivePath: `assets/${orphanId}.png` },
+      { id: ampId, projectId: 'proj-amp', presetId: 'p1', filename: 'big.png', mime: 'image/png', width: 8, height: 8, size: bigBuf.length, createdAt: ts, kind: 'generated', url: `/assets-store/${ampId}.png`, archivePath: `assets/${ampId}.png` },
+    ],
+    snapshots: [],
+  }), 'utf8'));
+
+  const ampForm = new FormData();
+  ampForm.append('files', new Blob([new Uint8Array(ampZip.toBuffer())], { type: 'application/zip' }), 'amp-backup.zip');
+  const ampRes = await fetch(`${dst.base}/api/import`, {
+    method: 'POST',
+    headers: { 'x-studio-csrf': dst.csrfToken },
+    body: ampForm,
+  });
+  assert.equal(ampRes.status, 200);
+  const ampBody = await ampRes.json() as { projects: Project[]; styles: StylePreset[]; warnings: string[] };
+  assert.equal(ampBody.projects.length, 0);
+  assert.equal(ampBody.styles.length, 0);
+  assert.ok(ampBody.warnings.some(w => w.includes('허용 한도')), `expected limit warning, got: ${ampBody.warnings.join(' | ')}`);
+  assert.equal(dst.store.list<Asset>('assets').length, 1);
+  assert.equal((await readdir(dst.store.importsDir)).length, 0);
 });

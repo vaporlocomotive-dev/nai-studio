@@ -55,7 +55,7 @@ export function BackupPanel({
   const restoreTask = useTask(refresh);
 
   function selectFile(picked: File | null) {
-    if (!picked) return;
+    if (restoreTask.busy || !picked) return;
     setFile(picked);
     setConfirmReplace(false);
     setRestoreResult(null);
@@ -140,12 +140,14 @@ export function BackupPanel({
       <button
         type="button"
         className={`dropzone ${drag ? 'dragging' : ''}`}
+        disabled={restoreTask.busy}
         onClick={() => fileInput.current?.click()}
-        onDragOver={event => { event.preventDefault(); setDrag(true); }}
+        onDragOver={event => { event.preventDefault(); if (!restoreTask.busy) setDrag(true); }}
         onDragLeave={() => setDrag(false)}
         onDrop={event => {
           event.preventDefault();
           setDrag(false);
+          if (restoreTask.busy) return;
           selectFile(event.dataTransfer.files?.[0] ?? null);
         }}
       >

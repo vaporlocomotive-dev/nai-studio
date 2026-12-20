@@ -16,7 +16,9 @@ import { lookupPromptTags } from '../src/server/tag-lookup.js';
 import { validateAgentTags, agentPlanSchema } from '../src/server/validation.js';
 import { inspectPromptPlan, validatePromptPlan } from '../src/server/prompt-policy.js';
 import { inlineToolSchema } from '../src/server/mcp-schema.js';
-import { applyGithubUpdate, isNewerVersion } from '../src/server/updater.js';
+import { applyGithubUpdate, applyUpdateZipBuffer, checkGithubUpdate, isNewerVersion } from '../src/server/updater.js';
+import { assertNoSymlinkInSubpathSync, isUncOrDevicePath } from '../src/server/path-safety.js';
+import { getAssetForEdit, importEditedAsset } from '../src/server/codex-repair.js';
 import { DEFAULT_SETTINGS, type Asset, type Job, type Project, type StylePreset } from '../src/shared/types.js';
 import { mechanicalPlan } from './helpers.js';
 
@@ -487,4 +489,115 @@ test('tag lookup, prompt-policy, validation, and updater handle false positives 
   assert.equal(existsSync(path.join(stageRoot, 'dictionaries', 'sample.txt')), true);
   assert.equal(existsSync(path.join(stageRoot, 'presets', 'Nyoru-Studio-preset.risup')), true);
   assert.equal(store.settings.githubRepo, DEFAULT_SETTINGS.githubRepo);
+});
+
+test('f302f05 parity: mixed-slash UNC/device blocking, dangling symlinks/junctions, safe GitHub API redirects, and getAssetForEdit symlink block', async t => {
+  const { dir, store, studio } = setupTempStudio(t);
+
+  // 1. Mixed-slash UNC & Windows NT device paths blocked in helper + importers
+  for (const badPath of [
+    '\\\\evil.example\\share\\a.png',
+    '//evil.example/share/a.png',
+    '\\/evil.example\\share\\a.png',
+    '/\\evil.example/share/a.png',
+    '\\/.' + '\\pipe\\foo.png',
+    '//?/C:/secret.png',
+    '\\??\\C:\\secret.png',
+    '/??/C:/secret.png',
+  ]) {
+    assert.equal(isUncOrDevicePath(badPath), true, `expected UNC/device block for ${badPath}`);
+    await assert.rejects(() => runAutomation(studio, 'import_character_files', { paths: [badPath] }, undefined, 'stdio'));
+  }
+
+  const proj = studio.createProject({ name: '심볼릭 테스트', characterTags: '1girl' });
+  const asset = await studio.saveAsset(proj.id, proj.presets[0]!.id, TINY_PNG, 'imported', 'ok.png');
+  const ctx = await getAssetForEdit(studio, { assetId: asset.id });
+  await assert.rejects(() => importEditedAsset(studio, {
+    sourceAssetId: asset.id,
+    contextToken: ctx.contextToken,
+    imagePath: '\\/evil.example\\share\\edited.png',
+    summary: 'mixed UNC',
+  }));
+
+  // 2. Dangling symlink / Windows junction blocked by assertNoSymlinkInSubpathSync & applyUpdateZipBuffer
+  const updRoot = mkdtempSync(path.join(os.tmpdir(), 'nai-dangling-root-'));
+  const outsideMissing = path.join(os.tmpdir(), `nai-dangling-missing-${Date.now()}`);
+  t.after(() => { rmSync(updRoot, { recursive: true, force: true }); rmSync(outsideMissing, { recursive: true, force: true }); });
+  const linkDir = path.join(updRoot, 'src');
+  let junctionCreated = false;
+  try {
+    symlinkSync(outsideMissing, linkDir, process.platform === 'win32' ? 'junction' : 'dir');
+    junctionCreated = true;
+  } catch { /* ignore if OS disallows */ }
+  if (junctionCreated) {
+    assert.throws(() => assertNoSymlinkInSubpathSync(updRoot, path.join(linkDir, 'file.ts')), /심볼릭 링크/);
+    const evilZip = new AdmZip();
+    evilZip.addFile('src/pwned.ts', Buffer.from('export const pwned = true;'));
+    assert.throws(() => applyUpdateZipBuffer(evilZip.toBuffer(), updRoot), /심볼릭 링크/);
+    assert.equal(existsSync(outsideMissing), false);
+  }
+
+  // 3. getAssetForEdit blocks symlink inside assetsDir
+  const symlinkAssetId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  const outsideImg = path.join(dir, 'outside.png');
+  writeFileSync(outsideImg, TINY_PNG);
+  const symAssetPath = path.join(store.assetsDir, `${symlinkAssetId}.png`);
+  let symAssetCreated = false;
+  try { symlinkSync(outsideImg, symAssetPath); symAssetCreated = true; } catch { /* Windows unprivileged EPERM */ }
+  if (symAssetCreated) {
+    store.put<Asset>('assets', {
+      id: symlinkAssetId, projectId: proj.id, presetId: proj.presets[0]!.id,
+      filename: 'sym.png', mime: 'image/png', width: 16, height: 16, size: TINY_PNG.length,
+      createdAt: new Date().toISOString(), kind: 'imported', url: `/assets-store/${symlinkAssetId}.png`,
+    });
+    await assert.rejects(() => getAssetForEdit(studio, { assetId: symlinkAssetId }), /허용되지 않은/);
+  }
+
+  // 4. checkGithubUpdate allows valid 301 redirect to /repositories/<id>/releases/latest and rejects evil/non-repo/port redirects
+  const stageRoot = mkdtempSync(path.join(os.tmpdir(), 'nai-upd-redir-'));
+  t.after(() => rmSync(stageRoot, { recursive: true, force: true }));
+  writeFileSync(path.join(stageRoot, 'package.json'), JSON.stringify({ name: 'nai-studio', version: '0.3.11' }));
+
+  const origFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = origFetch; });
+  let mode: 'valid-301' | 'evil-host' | 'bad-path' | 'bad-port-dl' = 'valid-301';
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const u = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (mode === 'valid-301') {
+      if (u === 'https://api.github.com/repos/old-owner/nai-studio/releases/latest') {
+        return new Response(null, { status: 301, headers: { location: 'https://api.github.com/repositories/123456/releases/latest' } });
+      }
+      if (u === 'https://api.github.com/repositories/123456/releases/latest') {
+        return new Response(JSON.stringify({ tag_name: 'v0.3.12', assets: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+    }
+    if (mode === 'evil-host') {
+      return new Response(null, { status: 301, headers: { location: 'https://evil.example/repos/x/y/releases/latest' } });
+    }
+    if (mode === 'bad-path') {
+      return new Response(null, { status: 301, headers: { location: 'https://api.github.com/user' } });
+    }
+    if (mode === 'bad-port-dl') {
+      return new Response(JSON.stringify({
+        tag_name: 'v0.3.12',
+        assets: [{ name: 'release.zip', browser_download_url: 'https://github.com:8443/old-owner/nai-studio/releases/download/v0.3.12/release.zip' }],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    throw new Error(`Unexpected fetch: ${u}`);
+  }) as typeof fetch;
+
+  const okInfo = await checkGithubUpdate(stageRoot, 'old-owner/nai-studio', true);
+  assert.equal(okInfo.updateAvailable, true);
+  assert.equal(okInfo.latestVersion, '0.3.12');
+
+  mode = 'evil-host';
+  const evilInfo = await checkGithubUpdate(stageRoot, 'old-owner/nai-studio', true);
+  assert.ok(evilInfo.error?.includes('신뢰할 수 없는'));
+
+  mode = 'bad-path';
+  const badPathInfo = await checkGithubUpdate(stageRoot, 'old-owner/nai-studio', true);
+  assert.ok(badPathInfo.error?.includes('신뢰할 수 없는'));
+
+  mode = 'bad-port-dl';
+  await assert.rejects(() => applyGithubUpdate(stageRoot, 'old-owner/nai-studio'), /신뢰할 수 없는/);
 });

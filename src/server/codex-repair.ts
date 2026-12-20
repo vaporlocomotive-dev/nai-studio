@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { constants as fsConstants } from 'node:fs';
 import { lstat, open, realpath, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
@@ -6,7 +7,7 @@ import { z } from 'zod';
 import type { Asset } from '../shared/types.js';
 import { promptContextFingerprint } from './design.js';
 import { Studio, StudioError } from './studio.js';
-import { assertNoNullByte, resolveInsideDir } from './path-safety.js';
+import { assertNoNullByte, assertRealFileInsideDir, isUncOrDevicePath, resolveInsideDir } from './path-safety.js';
 
 const MAX_FILE_BYTES = 32 * 1024 * 1024;
 const MAX_INLINE_BYTES = 8 * 1024 * 1024;
@@ -54,9 +55,13 @@ async function isInsideAnyDir(realTarget: string, dirs: readonly string[]): Prom
 
 const BLOCKED_DATA_FILES = new Set(['studio.sqlite', 'studio.sqlite-wal', 'studio.sqlite-shm', 'vault.key', 'vault.dpapi', 'mcp-token', 'http-mcp-token', 'server.lock']);
 
+function isDisallowedLocalPath(value: string): boolean {
+  return !path.isAbsolute(value) || isUncOrDevicePath(value) || (process.platform === 'win32' && !/^[A-Za-z]:[\\/]/.test(value));
+}
+
 export async function assertSafeLocalImportPath(filename: string, studio: Studio): Promise<string> {
   assertNoNullByte(filename);
-  if (!path.isAbsolute(filename) || /^(?:\\\\|\/\/)/.test(filename) || /^\\\\[.?]\\/.test(filename)) throw new StudioError('파일 경로는 이 PC의 절대 경로로 지정하세요.');
+  if (isDisallowedLocalPath(filename)) throw new StudioError('파일 경로는 이 PC의 절대 경로로 지정하세요.');
   const segments = path.resolve(filename).split(/[\\/]+/).filter(Boolean);
   if (segments.some(seg => seg.startsWith('.') && seg !== '.' && seg !== '..')) throw new StudioError('숨김 디렉터리나 숨김 파일은 가져올 수 없습니다.');
   let linkInfo: Awaited<ReturnType<typeof lstat>>;
@@ -66,9 +71,10 @@ export async function assertSafeLocalImportPath(filename: string, studio: Studio
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new StudioError('가져올 파일을 찾을 수 없습니다.', 404);
     throw error;
   }
-  if (linkInfo.isSymbolicLink()) throw new StudioError('심볼릭 링크 파일은 가져올 수 없습니다.');
+  if (linkInfo.isSymbolicLink()) throw new StudioError('심볼릭 링크 파일은 지원하지 않는 가져오기 대상입니다.');
+  if (!linkInfo.isFile()) throw new StudioError('일반 파일만 가져올 수 있습니다.');
   const real = await realpath(filename);
-  if (/^(?:\\\\|\/\/)/.test(real) || /^\\\\[.?]\\/.test(real)) throw new StudioError('파일 경로는 이 PC의 절대 경로로 지정하세요.');
+  if (isDisallowedLocalPath(real)) throw new StudioError('파일 경로는 이 PC의 절대 경로로 지정하세요.');
   const realSegments = real.split(/[\\/]+/).filter(Boolean);
   if (realSegments.some(seg => seg.startsWith('.') && seg !== '.' && seg !== '..')) throw new StudioError('숨김 디렉터리나 숨김 파일은 가져올 수 없습니다.');
   const realDataDir = await realpath(studio.store.dataDir).catch(() => path.resolve(studio.store.dataDir));
@@ -89,7 +95,7 @@ export async function assertSafeLocalImportPath(filename: string, studio: Studio
 
 async function readLocalImage(filename: string, maxBytes = MAX_FILE_BYTES, studio?: Studio) {
   assertNoNullByte(filename);
-  if (!path.isAbsolute(filename) || /^(?:\\\\|\/\/)/.test(filename) || /^\\\\[.?]\\/.test(filename)) throw new StudioError('이미지는 이 PC의 절대 파일 경로로 지정하세요.');
+  if (isDisallowedLocalPath(filename)) throw new StudioError('이미지는 이 PC의 절대 파일 경로로 지정하세요.');
   if (!/\.(png|jpe?g|webp)$/i.test(filename)) throw new StudioError('PNG, JPEG, WebP 이미지 파일만 가져올 수 있습니다.');
   let realPath: string;
   try {
@@ -98,10 +104,10 @@ async function readLocalImage(filename: string, maxBytes = MAX_FILE_BYTES, studi
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new StudioError('이미지 파일을 찾을 수 없습니다.', 404);
     throw error;
   }
-  if (/^(?:\\\\|\/\/)/.test(realPath) || /^\\\\[.?]\\/.test(realPath) || !/\.(png|jpe?g|webp)$/i.test(realPath)) {
+  if (isDisallowedLocalPath(realPath) || !/\.(png|jpe?g|webp)$/i.test(realPath)) {
     throw new StudioError('PNG, JPEG, WebP 이미지 파일만 가져올 수 있습니다.');
   }
-  const file = await open(realPath, 'r');
+  const file = await open(realPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
   try {
     const info = await file.stat();
     if (!info.isFile() || info.size === 0 || info.size > maxBytes) throw new StudioError('32MB 이하의 일반 이미지 파일만 가져올 수 있습니다.');
@@ -159,7 +165,13 @@ export async function getAssetForEdit(studio: Studio, args: unknown, options?: {
 export async function getAssetForEdit(studio: Studio, args: unknown, options: { allowSourcePath?: boolean } = {}): Promise<AssetForEditResult> {
   const input = getAssetForEditSchema.parse(args);
   const { asset, project, preset, lockedSettings, contextToken } = context(studio, input.assetId);
-  const sourcePath = path.resolve(studio.assetPath(asset.id));
+  let sourcePath: string;
+  try {
+    sourcePath = await assertRealFileInsideDir(studio.store.assetsDir, studio.assetPath(asset.id));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new StudioError('수정할 원본 이미지를 찾을 수 없습니다.', 404);
+    throw new StudioError('허용되지 않은 이미지 경로입니다.', 403);
+  }
   const buffer = await readLocalImage(sourcePath);
   await validateImage(buffer);
   const preview = await sharp(buffer, { limitInputPixels: MAX_PIXELS, failOn: 'error' })

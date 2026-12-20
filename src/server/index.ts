@@ -1,7 +1,7 @@
 import express, { type Request, type Response, type NextFunction } from 'express';
 import multer from 'multer';
 import { randomBytes } from 'node:crypto';
-import { createWriteStream, existsSync, readFileSync, writeFileSync, mkdirSync, unlinkSync, statSync } from 'node:fs';
+import { constants as fsConstants, createWriteStream, existsSync, readFileSync, writeFileSync, mkdirSync, unlinkSync, statSync } from 'node:fs';
 import { lstat, open, realpath, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -20,7 +20,7 @@ import { checkGithubUpdate, applyGithubUpdate } from './updater.js';
 import { LlmAgentManager, createLlmProfileCreateSchema, createLlmProfilePatchSchema } from './llm-agent.js';
 import { parseRisuPresetFile, renderRisuPresetPrompt } from './risup.js';
 import { loadHexToken, redactSecrets, sameSecret } from './security.js';
-import { UUID_PATTERN, assertNoNullByte, assertNoSymlinkInSubpathSync, assertRealFileInsideDir, resolveInsideDir } from './path-safety.js';
+import { UUID_PATTERN, assertNoNullByte, assertNoSymlinkInSubpathSync, assertRealFileInsideDir, isUncOrDevicePath, resolveInsideDir } from './path-safety.js';
 import { exportStudioBackup, MAX_BACKUP_ZIP_BYTES, restoreStudioBackup } from './backup.js';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -85,7 +85,7 @@ const MAX_IMPORT_BATCH_BYTES = 500 * 1024 * 1024;
 
 async function readSafeImportFile(filename: string, maxFileBytes: number, remainingBatchBytes: number): Promise<Buffer> {
   assertNoNullByte(filename);
-  if (!path.isAbsolute(filename) || /^(?:\\\\|\/\/)/.test(filename) || /^\\\\[.?]\\/.test(filename)) {
+  if (!path.isAbsolute(filename) || isUncOrDevicePath(filename) || (process.platform === 'win32' && !/^[A-Za-z]:[\\/]/.test(filename))) {
     throw new StudioError('파일 경로는 이 PC의 절대 경로여야 합니다.');
   }
   if (!ALLOWED_IMPORT_EXT_RE.test(filename)) {
@@ -100,10 +100,10 @@ async function readSafeImportFile(filename: string, maxFileBytes: number, remain
     }
     throw error;
   }
-  if (/^(?:\\\\|\/\/)/.test(real) || /^\\\\[.?]\\/.test(real) || !ALLOWED_IMPORT_EXT_RE.test(real)) {
+  if (isUncOrDevicePath(real) || (process.platform === 'win32' && !/^[A-Za-z]:[\\/]/.test(real)) || !ALLOWED_IMPORT_EXT_RE.test(real)) {
     throw new StudioError('지원하지 않는 가져오기 파일 대상입니다.');
   }
-  const handle = await open(real, 'r');
+  const handle = await open(real, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
   try {
     const info = await handle.stat();
     if (!info.isFile() || info.size > maxFileBytes) {
@@ -325,6 +325,7 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
     res.download(realZipPath,'NAI-Studio-assets.zip');
   });
   // Browser-only full studio backup & restore endpoints (never exposed via MCP or /automation)
+  let restoreInProgress=false;
   app.post('/api/backup/export',async(req,res)=>{
     const spec=z.object({includeSecrets:z.boolean().optional(),includeHistoryAssets:z.boolean().optional(),theme:z.string().max(40).optional()}).strict().parse(req.body??{});
     const stamp=new Date().toISOString().slice(0,10);
@@ -356,6 +357,10 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
     }
     const tempZip=resolveInsideDir(studio.store.importsDir,`restore-${randomBytes(16).toString('hex')}.zip`);
     assertNoSymlinkInSubpathSync(studio.store.importsDir,tempZip);
+    if(restoreInProgress){
+      throw new StudioError('이미 다른 백업 복원이 진행 중입니다. 잠시 후 다시 시도해 주세요.',409);
+    }
+    restoreInProgress=true;
     let total=0;
     try{
       await new Promise<void>((resolve,reject)=>{
@@ -391,12 +396,15 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
         ws.on('drain',()=>{if(!settled)req.resume();});
         req.on('end',()=>{
           if(settled)return;
-          ws.end(()=>{if(!settled){settled=true;resolve();}});
+          if(streamClosed){settled=true;resolve();return;}
+          ws.once('close',()=>{if(!settled){settled=true;resolve();}});
+          ws.end();
         });
       });
       if(total===0)throw new StudioError('비어 있는 백업 파일입니다.');
       res.json(await restoreStudioBackup(studio,tempZip,{mode,applySettings,restoreSecrets,llmAgent,selfPort:options.port}));
     }finally{
+      restoreInProgress=false;
       await unlink(tempZip).catch(()=>{});
     }
   });
