@@ -145,7 +145,7 @@ export function AssetBoard({ project, presets, state, inspectedId, tileSize = 'm
     });
   }
   function exportImages(ids: string[]) { setMenu(null); onExport(ids); }
-  function editImage(assetId: string) { const asset = assetMap.get(assetId); setMenu(null); if (asset) onEdit(asset); }
+  function editImage(assetId: string) { const asset = assetMap.get(assetId); setMenu(null); if (asset) { onMarkAssetSeen?.(asset.id); onEdit(asset); } }
   async function requestCodex(ids: string[]) {
     setMenu(null); setNotice(''); setCopying(true);
     try {
@@ -185,8 +185,8 @@ export function AssetBoard({ project, presets, state, inspectedId, tileSize = 'm
     </div>
     {menu && <AssetQuickMenu menu={menu} onClose={() => setMenu(null)} onEscape={() => grid.current?.focus({ preventScroll: true })}>
       <div className="quick-menu-title">프리셋 {menu.presetIds.length}개 · 이미지 {menu.assetIds.length}개</div>
-      {menu.presetIds.length === 1 && menu.assetIds.length === 1 && <button role="menuitem" onClick={() => { setLightboxPresetId(menu.presetIds[0]!); setMenu(null); }}><ZoomIn size={16} />이미지 크게 보기</button>}
-      {menu.presetIds.length === 1 && <button role="menuitem" onClick={() => { setHistoryPresetId(menu.presetIds[0]!); setMenu(null); }}><History size={16} />이전 이미지 기록 보기</button>}
+      {menu.presetIds.length === 1 && menu.assetIds.length === 1 && <button role="menuitem" onClick={() => { if (menu.assetIds[0]) onMarkAssetSeen?.(menu.assetIds[0]); setLightboxPresetId(menu.presetIds[0]!); setMenu(null); }}><ZoomIn size={16} />이미지 크게 보기</button>}
+      {menu.presetIds.length === 1 && <button role="menuitem" onClick={() => { if (menu.assetIds[0]) onMarkAssetSeen?.(menu.assetIds[0]); setHistoryPresetId(menu.presetIds[0]!); setMenu(null); }}><History size={16} />이전 이미지 기록 보기</button>}
       <button role="menuitem" disabled={task.busy || !menu.assetIds.length} onClick={() => void addToReferences(menu.assetIds)}><ImagePlus size={16} />{menu.assetIds.length > 1 ? `선택 이미지 ${menu.assetIds.length}개를 레퍼런스에 추가` : '이 이미지를 레퍼런스에 추가'}</button>
       <button role="menuitem" disabled={copying || task.busy || !menu.assetIds.length} onClick={() => void requestCodex(menu.assetIds)}><Copy size={16} />Codex에 수정 요청 복사</button>
       <button role="menuitem" disabled={task.busy || !generatable(menu.presetIds)} onClick={() => void generate(menu.presetIds)}><Play size={16} />선택 프리셋 생성·재생성</button>

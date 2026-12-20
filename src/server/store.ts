@@ -46,6 +46,7 @@ export class Store {
   stateVersion = 1;
   private cachedStateJson: string | null = null;
   private readonly key: Buffer;
+  private txDepth = 0;
   constructor(readonly dataDir: string, key?: Buffer) {
     mkdirSync(dataDir, { recursive: true, mode: 0o700 });
     this.assetsDir = path.join(dataDir, 'assets'); this.exportsDir = path.join(dataDir, 'exports'); this.importsDir = path.join(dataDir, 'imports');
@@ -146,12 +147,27 @@ export class Store {
   }
   meta<T = unknown>(key: string): T | undefined { const row = this.db.prepare('SELECT value FROM meta WHERE key=?').get(key) as { value: string } | undefined; return row ? JSON.parse(row.value) as T : undefined; }
   private bumpVersion() { this.stateVersion++; this.cachedStateJson = null; }
+  bump() { this.bumpVersion(); }
   setMeta(key: string, value: unknown) { this.db.prepare('INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, JSON.stringify(value)); this.bumpVersion(); }
   list<T>(table: Table): T[] { return (this.db.prepare(`SELECT value FROM ${table} ORDER BY rowid`).all() as { value: string }[]).map(r => JSON.parse(r.value) as T); }
   get<T>(table: Table, key: string): T | undefined { const row = this.db.prepare(`SELECT value FROM ${table} WHERE id=?`).get(key) as { value: string } | undefined; return row ? JSON.parse(row.value) as T : undefined; }
   put<T extends { id: string }>(table: Table, value: T) { this.db.prepare(`INSERT INTO ${table}(id,value) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value`).run(value.id, JSON.stringify(value)); this.bumpVersion(); return value; }
   remove(table: Table, key: string) { this.db.prepare(`DELETE FROM ${table} WHERE id=?`).run(key); this.bumpVersion(); }
-  transaction<T>(fn: () => T): T { this.db.exec('BEGIN IMMEDIATE'); try { const v = fn(); this.db.exec('COMMIT'); return v; } catch (e) { this.db.exec('ROLLBACK'); throw e; } }
+  transaction<T>(fn: () => T): T {
+    if (this.txDepth === 0) {
+      this.db.exec('BEGIN IMMEDIATE');
+      this.txDepth++;
+      try { const v = fn(); this.db.exec('COMMIT'); return v; }
+      catch (e) { this.db.exec('ROLLBACK'); throw e; }
+      finally { this.txDepth--; }
+    }
+    const sp = `sp_${this.txDepth}`;
+    this.db.exec(`SAVEPOINT ${sp}`);
+    this.txDepth++;
+    try { const v = fn(); this.db.exec(`RELEASE SAVEPOINT ${sp}`); return v; }
+    catch (e) { this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp}`); throw e; }
+    finally { this.txDepth--; }
+  }
   get settings(): Settings { return { ...DEFAULT_SETTINGS, ...this.meta<Settings>('settings') }; }
   get paused() { return this.meta<boolean>('paused') ?? true; }
   set paused(value: boolean) { this.setMeta('paused', value); }
@@ -170,15 +186,38 @@ export class Store {
   addSnapshot(snap: ProjectSnapshot, maxPerProject = 25) {
     this.db.prepare('INSERT INTO snapshots(id,project_id,folder_id,batch_id,source,created_at,value) VALUES(?,?,?,?,?,?,?)')
       .run(snap.id, snap.projectId, snap.folderId ?? null, snap.batchId ?? null, snap.source, snap.createdAt, JSON.stringify(snap));
-    // Keep up to maxPerProject recent snapshots per character (prioritizing latest ai-plan/checkpoint if trimming)
-    const rows = this.db.prepare('SELECT id, source FROM snapshots WHERE project_id=? ORDER BY created_at DESC, rowid DESC').all(snap.projectId) as { id: string; source: string }[];
+    // Keep up to maxPerProject recent snapshots per character (protecting latest ai-plan, checkpoint, and folder-batch)
+    const rows = this.db.prepare('SELECT id, source, batch_id FROM snapshots WHERE project_id=? ORDER BY created_at DESC, rowid DESC').all(snap.projectId) as { id: string; source: string; batch_id: string | null }[];
     if (rows.length > maxPerProject) {
       const keep = new Set(rows.slice(0, maxPerProject).map(r => r.id));
       const latestAi = rows.find(r => r.source === 'ai-plan');
+      const latestCheckpoint = rows.find(r => r.source === 'checkpoint');
+      const latestBatch = rows.find(r => r.batch_id !== null);
       if (latestAi) keep.add(latestAi.id);
+      if (latestCheckpoint) keep.add(latestCheckpoint.id);
+      if (latestBatch) keep.add(latestBatch.id);
       for (const row of rows) if (!keep.has(row.id)) this.db.prepare('DELETE FROM snapshots WHERE id=?').run(row.id);
     }
     return snap;
+  }
+  hasQueuedJobs(): boolean {
+    return Boolean(this.db.prepare('SELECT 1 FROM jobs WHERE value LIKE \'%"status":"queued"%\' LIMIT 1').get());
+  }
+  pruneTerminalJobs(maxJobs = 500) {
+    const countRow = this.db.prepare('SELECT COUNT(*) AS cnt FROM jobs').get() as { cnt: number };
+    if (countRow.cnt <= maxJobs) return;
+    let excess = countRow.cnt - maxJobs;
+    const rows = this.db.prepare('SELECT id, value FROM jobs ORDER BY rowid ASC').all() as { id: string; value: string }[];
+    for (const row of rows) {
+      if (excess <= 0) break;
+      try {
+        const job = JSON.parse(row.value) as Job;
+        if (job.status === 'completed' || job.status === 'failed' || job.status === 'cancelled') {
+          this.db.prepare('DELETE FROM jobs WHERE id=?').run(row.id);
+          excess--;
+        }
+      } catch { /* skip */ }
+    }
   }
   getSnapshot(snapshotId: string): ProjectSnapshot | undefined {
     const row = this.db.prepare('SELECT value FROM snapshots WHERE id=?').get(snapshotId) as { value: string } | undefined;
@@ -259,12 +298,16 @@ export class Store {
     const row = this.db.prepare('SELECT value FROM llm_profiles WHERE id=?').get(profileId) as { value: string } | undefined;
     if (!row) throw new Error('AI API 프로필을 찾을 수 없습니다.');
     const cur = JSON.parse(row.value) as StoredLlmProfile;
+    const nextBaseUrl = patch.baseUrl !== undefined ? patch.baseUrl.trim().replace(/\/+$/, '') : undefined;
+    const baseOriginChanged = nextBaseUrl !== undefined && (() => {
+      try { return new URL(nextBaseUrl).origin !== new URL(cur.baseUrl).origin; } catch { return nextBaseUrl !== cur.baseUrl; }
+    })();
     const newKey = patch.apiKey !== undefined ? patch.apiKey.trim() : undefined;
     const updated: StoredLlmProfile = {
       ...cur,
       ...(patch.name !== undefined ? { name: patch.name.trim() } : {}),
       ...(patch.provider !== undefined ? { provider: patch.provider } : {}),
-      ...(patch.baseUrl !== undefined ? { baseUrl: patch.baseUrl.trim().replace(/\/+$/, '') } : {}),
+      ...(nextBaseUrl !== undefined ? { baseUrl: nextBaseUrl } : {}),
       ...(patch.model !== undefined ? { model: patch.model.trim() } : {}),
       ...(patch.maxTurns !== undefined ? { maxTurns: Math.min(20, Math.max(1, Math.round(patch.maxTurns))) } : {}),
       ...(patch.serviceTier !== undefined ? { serviceTier: patch.serviceTier } : {}),
@@ -276,7 +319,11 @@ export class Store {
       ...(patch.reasoningEffort !== undefined ? { reasoningEffort: patch.reasoningEffort } : {}),
       ...(patch.geminiSafetyThreshold !== undefined ? { geminiSafetyThreshold: patch.geminiSafetyThreshold } : {}),
       ...(patch.isDefault !== undefined ? { isDefault: patch.isDefault } : {}),
-      ...(newKey !== undefined ? { keyHint: newKey ? `••••${newKey.slice(-4)}` : '(키 없음)', encryptedApiKey: newKey ? this.encrypt(newKey) : '' } : {}),
+      ...(newKey !== undefined
+        ? { keyHint: newKey ? `••••${newKey.slice(-4)}` : '(키 없음)', encryptedApiKey: newKey ? this.encrypt(newKey) : '' }
+        : baseOriginChanged
+          ? { keyHint: '(키 없음)', encryptedApiKey: '' }
+          : {}),
       updatedAt: now(),
     };
     this.transaction(() => {
@@ -378,6 +425,91 @@ export class Store {
     const existing = this.getRisuPreset(presetId);
     if (existing?.builtin) throw new Error('기본 내장 프리셋은 삭제할 수 없습니다.');
     this.db.prepare('DELETE FROM risu_presets WHERE id=?').run(presetId);
+  }
+  listAllRisuPresets(): RisuPromptPreset[] {
+    return (this.db.prepare('SELECT value FROM risu_presets ORDER BY rowid ASC').all() as { value: string }[])
+      .map(r => JSON.parse(r.value) as RisuPromptPreset);
+  }
+  listAllSnapshots(): ProjectSnapshot[] {
+    return (this.db.prepare('SELECT value FROM snapshots ORDER BY created_at ASC, rowid ASC').all() as { value: string }[])
+      .map(r => JSON.parse(r.value) as ProjectSnapshot);
+  }
+  exportAccounts(includeSecrets: boolean): Array<Account & { token?: string }> {
+    return this.list<StoredAccount>('accounts').map(({ encryptedToken, ...pub }) =>
+      includeSecrets ? { ...pub, token: this.decrypt(encryptedToken) } : pub,
+    );
+  }
+  exportLlmProfiles(includeSecrets: boolean): Array<LlmProfile & { apiKey?: string }> {
+    return (this.db.prepare('SELECT value FROM llm_profiles ORDER BY rowid ASC').all() as { value: string }[])
+      .map(r => {
+        const { encryptedApiKey, ...pub } = JSON.parse(r.value) as StoredLlmProfile;
+        return includeSecrets ? { ...pub, apiKey: encryptedApiKey ? this.decrypt(encryptedApiKey) : '' } : pub;
+      });
+  }
+  snapshotLlmKeys(): Map<string, { encryptedApiKey: string; keyHint: string }> {
+    const map = new Map<string, { encryptedApiKey: string; keyHint: string }>();
+    for (const r of this.db.prepare('SELECT id, value FROM llm_profiles').all() as { id: string; value: string }[]) {
+      const item = JSON.parse(r.value) as StoredLlmProfile;
+      if (item.encryptedApiKey) map.set(r.id, { encryptedApiKey: item.encryptedApiKey, keyHint: item.keyHint });
+    }
+    return map;
+  }
+  restoreAccount(input: { id: string; name: string; enabled: boolean; priority: number; token: string }): Account {
+    const token = input.token.trim();
+    const account: StoredAccount = {
+      id: input.id, name: input.name.trim(), tokenHint: `••••${token.slice(-4)}`, enabled: input.enabled, priority: input.priority,
+      active: null, tier: null, quota: null, unavailable: false, anlas: null, status: 'unchecked',
+      encryptedToken: this.encrypt(token),
+    };
+    this.put('accounts', account);
+    const { encryptedToken: _, ...safe } = account;
+    return safe;
+  }
+  restoreLlmProfile(
+    profile: LlmProfile & { apiKey?: string },
+    preserveExistingKey = true,
+    fallback?: { encryptedApiKey: string; keyHint: string },
+  ): LlmProfile {
+    const row = this.db.prepare('SELECT value FROM llm_profiles WHERE id=?').get(profile.id) as { value: string } | undefined;
+    const existing = row ? JSON.parse(row.value) as StoredLlmProfile : undefined;
+    const rawKey = typeof profile.apiKey === 'string' ? profile.apiKey.trim() : '';
+    let encryptedApiKey = '';
+    let keyHint = '(키 없음)';
+    const sameOrigin = (a: string, b: string) => {
+      try { return new URL(a).origin === new URL(b).origin; } catch { return a.trim().replace(/\/+$/, '') === b.trim().replace(/\/+$/, ''); }
+    };
+    if (rawKey) {
+      encryptedApiKey = this.encrypt(rawKey);
+      keyHint = `••••${rawKey.slice(-4)}`;
+    } else if (preserveExistingKey && existing?.encryptedApiKey && sameOrigin(profile.baseUrl, existing.baseUrl)) {
+      encryptedApiKey = existing.encryptedApiKey;
+      keyHint = existing.keyHint;
+    } else if (preserveExistingKey && fallback?.encryptedApiKey) {
+      encryptedApiKey = fallback.encryptedApiKey;
+      keyHint = fallback.keyHint;
+    }
+    const { apiKey: _, ...pubFields } = profile;
+    const stored: StoredLlmProfile = { ...pubFields, keyHint, encryptedApiKey };
+    this.db.prepare('INSERT INTO llm_profiles(id,value) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value')
+      .run(stored.id, JSON.stringify(stored));
+    const { encryptedApiKey: __, ...pub } = stored;
+    return pub;
+  }
+  clearForReplace(keepAccounts: boolean) {
+    this.transaction(() => {
+      for (const table of ['projects', 'folders', 'assets', 'jobs', 'styles', 'modules'] as const) {
+        this.db.prepare(`DELETE FROM ${table}`).run();
+      }
+      this.db.prepare('DELETE FROM snapshots').run();
+      this.db.prepare('DELETE FROM risu_presets').run();
+      this.db.prepare('DELETE FROM llm_runs').run();
+      this.db.prepare('DELETE FROM llm_profiles').run();
+      if (!keepAccounts) {
+        this.db.prepare('DELETE FROM accounts').run();
+        this.setMeta('activeAccountId', null);
+      }
+      this.bumpVersion();
+    });
   }
   close() { this.db.close(); }
 }

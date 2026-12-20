@@ -6,8 +6,8 @@ import { readSafeZip, validateArchiveEntryName } from './zip-safety.js';
 
 let cached: { repo: string; at: number; result: UpdateCheckResult & { zipAssetUrl?: string | null } } | null = null;
 const CACHE_TTL_MS = 15 * 60 * 1000;
-const ALLOWED_PREFIXES = ['dist/', 'src/', 'scripts/'];
-const ALLOWED_FILES = new Set(['package.json', 'package-lock.json', 'README.md', 'index.html', 'NAI-Studio.cmd', 'Stop-NAI-Studio.cmd', 'Nyoru-Studio.cmd', 'Stop-Nyoru-Studio.cmd', 'tsconfig.json', 'tsconfig.server.json', 'vite.config.ts']);
+const ALLOWED_PREFIXES = ['dist/', 'src/', 'scripts/', 'dictionaries/', 'presets/'];
+const ALLOWED_FILES = new Set(['package.json', 'package-lock.json', 'README.md', 'index.html', 'NAI-Studio.cmd', 'Stop-NAI-Studio.cmd', 'Nyoru-Studio.cmd', 'Stop-Nyoru-Studio.cmd', 'tsconfig.json', 'tsconfig.server.json', 'vite.config.ts', 'Dockerfile', 'compose.yaml', '.dockerignore']);
 
 export function normalizeGithubRepo(raw?: string): string {
   const trimmed = (raw ?? '').trim();
@@ -42,14 +42,14 @@ function assertTrustedGithubDownloadUrl(rawUrl: string): URL {
 }
 
 function parseSemver(v: string): [number, number, number] | null {
-  const m = v.trim().replace(/^v/i, '').match(/^(\d+)\.(\d+)\.(\d+)/);
+  const m = v.trim().replace(/^v/i, '').match(/^(\d+)\.(\d+)\.(\d+)$/);
   if (!m) return null;
   return [Number(m[1]), Number(m[2]), Number(m[3])];
 }
 
 export function isNewerVersion(current: string, latest: string): boolean {
   const c = parseSemver(current), l = parseSemver(latest);
-  if (!c || !l) return latest.trim().replace(/^v/i, '') !== current.trim().replace(/^v/i, '');
+  if (!c || !l) return false;
   for (let i = 0; i < 3; i++) {
     if (l[i]! > c[i]!) return true;
     if (l[i]! < c[i]!) return false;
@@ -152,12 +152,17 @@ export function applyUpdateZipBuffer(zipBuffer: Buffer, rootDir: string): number
   });
   if (!files.size) throw new Error('업데이트 압축 파일이 비어 있습니다.');
 
+  // Strip a shared top-level wrapper folder ONLY when every entry sits inside that single directory.
+  const rawNames = [...files.keys()];
+  const firstSegs = new Set(rawNames.map(n => (n.includes('/') ? n.slice(0, n.indexOf('/')) : '')));
+  const onlyTopDir = firstSegs.size === 1 ? [...firstSegs][0]! : '';
+  const stripTopDir = Boolean(onlyTopDir && !ALLOWED_FILES.has(onlyTopDir) && !ALLOWED_PREFIXES.some(p => p === `${onlyTopDir}/`));
+
   const seenPostStrip = new Set<string>();
   const prepared: Array<{ dest: string; data: Buffer }> = [];
   for (const [rawRel, data] of files) {
-    const parts = rawRel.split('/');
-    const rel = parts.length > 1 && !ALLOWED_FILES.has(parts[0]!) && !ALLOWED_PREFIXES.some(p => rawRel.startsWith(p))
-      ? validateArchiveEntryName(parts.slice(1).join('/'))
+    const rel = stripTopDir && rawRel.startsWith(`${onlyTopDir}/`)
+      ? validateArchiveEntryName(rawRel.slice(onlyTopDir.length + 1))
       : rawRel;
     if (!rel || rel.startsWith('data/') || rel.startsWith('node_modules/')) continue;
     if (!ALLOWED_FILES.has(rel) && !ALLOWED_PREFIXES.some(prefix => rel.startsWith(prefix))) continue;

@@ -105,9 +105,9 @@ function ownValue<T>(record: Readonly<Record<string, T>>, name: string): T | und
 function hint(value: string): Partial<Hint> { return ownValue(TAG_SEMANTIC_HINTS, value) ?? {}; }
 function combineWarnings(...values: Array<string | undefined>) { return values.filter(Boolean).join(' ') || undefined; }
 function isCandidate(value: string) {
-  if (!value || value.length > 100 || /[\r\n,{}\[\]|]/.test(value) || /::/.test(value)) return false;
-  if (!/^[a-z0-9 _'():;!?<>.\/+\\-]+$/i.test(value)) return false;
-  if (/[a-z]/i.test(value) && /[.!?]/.test(value)) return false;
+  if (!value || value.length > 100 || /[\r\n,{}\[\]|]/.test(value) || /::|https?:\/\//i.test(value)) return false;
+  if (!/^[a-z0-9 _'():;!?<>.\/+\\^@=-]+$/i.test(value)) return false;
+  if (/[.?!]\s+[a-z]/i.test(value) || (value.trim().split(/\s+/).length >= 4 && /[.!?]$/.test(value.trim()))) return false;
   if (value.trim().split(/\s+/).length > 8) return false;
   return !/^(?:she|he|they|we|i|you|her|his|their|please|draw|generate|the character|a woman|a man)\b/i.test(value.trim());
 }
@@ -174,6 +174,7 @@ function loadLocalDict(filename: string, label: string, dataDir?: string): Local
     localDictCache.set(cacheKey, empty);
     return empty;
   }
+  let loaded = false;
   try {
     const buf = readFileSync(resolved);
     const raw = resolved.endsWith('.gz') ? gunzipSync(buf, { maxOutputLength: 64 * 1024 * 1024 }).toString('utf8') : buf.toString('utf8');
@@ -194,17 +195,18 @@ function loadLocalDict(filename: string, label: string, dataDir?: string): Local
         if (lst.length < 500) lst.push(idx);
       }
     }
+    loaded = true;
   } catch (err) {
     console.error(`[tag-lookup] 로컬 ${label} 사전 로드 오류:`, err);
   }
   const dict: LocalDict = { exact, entries, wordIndex };
-  localDictCache.set(cacheKey, dict);
+  if (loaded) localDictCache.set(cacheKey, dict);
   return dict;
 }
 
 function findLocalExact(dict: LocalDict | null, value: string): LocalDictEntry | undefined {
   if (!dict || !dict.entries.length) return undefined;
-  return dict.exact.get(value) ?? dict.exact.get(value.replace(/_/g, ' '));
+  return dict.exact.get(value) ?? dict.exact.get(value.replace(/_/g, ' ')) ?? dict.exact.get(value.replace(/ /g, '_'));
 }
 
 function findLocalRelated(dict: LocalDict | null, query: string, limit = 5): string[] | undefined {
@@ -264,7 +266,9 @@ export async function lookupPromptTags(input: { tags: string[] }, fetcher: typeo
       });
       continue;
     }
-    if (!isCandidate(input.tags[i]!)) { result.set(name, { canonicalNAI: name, status: 'unverified', ...hint(name), warning: '개별 태그 후보 형식이 아니므로 원격 조회하지 않았다. 문장·프롬프트 전체·가중치 구문 대신 태그 하나씩 입력한다.' }); continue; }
+    const rawInput = input.tags[i]!;
+    const singleTokenSane = !rawInput.includes(',') && !rawInput.includes('\n') && !rawInput.includes('::') && rawInput.length <= 100;
+    if (!(singleTokenSane && (dbHit || e6Hit)) && !isCandidate(rawInput)) { result.set(name, { canonicalNAI: name, status: 'unverified', ...hint(name), warning: '개별 태그 후보 형식이 아니므로 원격 조회하지 않았다. 문장·프롬프트 전체·가중치 구문 대신 태그 하나씩 입력한다.' }); continue; }
     // When local offline Danbooru is active (or E621 hit when online lookup not needed), resolve offline immediately without requiring VPN
     if (hasLocalDb || (hasLocalE6 && e6Hit)) {
       const base = hint(canonical);

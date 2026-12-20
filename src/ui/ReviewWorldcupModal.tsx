@@ -33,6 +33,19 @@ export function ReviewWorldcupModal({ project, assets, initialRejectedIds, onSyn
     if (index >= items.length && items.length > 0) setIndex(items.length - 1);
   }, [items.length, index]);
 
+  useEffect(() => {
+    const validIds = new Set(items.map(i => i.preset.id));
+    setApproved(prev => {
+      const next = new Set([...prev].filter(id => validIds.has(id)));
+      return next.size === prev.size ? prev : next;
+    });
+    const nextRejected = [...rejected].filter(id => validIds.has(id));
+    if (nextRejected.length !== rejected.size) {
+      setRejected(new Set(nextRejected));
+      onSyncRejected(nextRejected);
+    }
+  }, [items]);
+
   const current = items[index];
   useEffect(() => {
     if (current?.asset.id) onMarkAssetSeen?.(current.asset.id);
@@ -91,8 +104,8 @@ export function ReviewWorldcupModal({ project, assets, initialRejectedIds, onSyn
   useEffect(() => {
     function onKey(event: globalThis.KeyboardEvent) {
       const target = event.target as HTMLElement | null;
-      if (target?.closest('input, textarea, select')) return;
-      if (event.key.toLowerCase() === 'z' && (event.ctrlKey || event.metaKey || !finished)) {
+      if (target?.closest('input, textarea, select, button, a, summary')) return;
+      if (event.key.toLowerCase() === 'z') {
         if (undoStack.length) { event.preventDefault(); undoLastDecision(); return; }
       }
       if (finished || !current) return;

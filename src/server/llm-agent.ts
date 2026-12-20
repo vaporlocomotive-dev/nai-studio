@@ -3,6 +3,7 @@ import type { GeminiSafetyThreshold, GuideModule, Job, LlmProfile, LlmProviderKi
 import { Studio, StudioError } from './studio.js';
 import { id, now } from './store.js';
 import { buildDesignBrief, DESIGN_WORKFLOW } from './design-workflow.js';
+import { designSourceFingerprint, promptContextFingerprint } from './design.js';
 import { inlineToolSchema, mcpFolderId } from './mcp-schema.js';
 import { agentPlanSchema, batchSchema, exportSchema, folderListSchema, folderSchema, moveProjectsSchema, projectCreateSchema, readModuleSchema, setPresetSeedSchema, updateStylePromptsSchema, validateAgentTags } from './validation.js';
 import { lookupPromptTags, tagLookupSchema } from './tag-lookup.js';
@@ -297,6 +298,7 @@ interface ProviderToolCall {
   id: string;
   name: string;
   args: Record<string, unknown>;
+  parseError?: string;
 }
 
 interface ProviderTurnResult {
@@ -312,14 +314,38 @@ function sanitizeMessage(msg: string, secret: string): string {
   return out.length > 500 ? `${out.slice(0, 500)}…` : out;
 }
 
-/** Gemini functionDeclarations rejects additionalProperties & exclusiveMinimum/etc. */
-function cleanGeminiSchema(node: unknown): unknown {
-  if (Array.isArray(node)) return node.map(cleanGeminiSchema);
+/** Gemini functionDeclarations rejects additionalProperties, exclusiveMinimum/Maximum, const, etc. */
+export function cleanGeminiSchema(node: unknown, inPropertiesMap = false): unknown {
+  if (Array.isArray(node)) return node.map(item => cleanGeminiSchema(item, false));
   if (!node || typeof node !== 'object') return node;
   const src = node as Record<string, unknown>;
+  if (inPropertiesMap) {
+    const propsOut: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(src)) {
+      propsOut[k] = cleanGeminiSchema(v, false);
+    }
+    return propsOut;
+  }
   const out: Record<string, unknown> = {};
+  const isInteger = src.type === 'integer' || (Array.isArray(src.type) && src.type.includes('integer'));
   for (const [k, v] of Object.entries(src)) {
-    if (['additionalProperties', '$schema', 'multipleOf', 'pattern'].includes(k)) continue;
+    if (['additionalProperties', '$schema', 'multipleOf', 'pattern', 'propertyNames', 'const', '$ref', '$defs', 'definitions', 'default', 'format'].includes(k)) continue;
+    if (k === 'exclusiveMinimum') {
+      if (typeof v === 'number' && out.minimum === undefined) {
+        out.minimum = isInteger ? Math.floor(v) + 1 : v;
+      }
+      continue;
+    }
+    if (k === 'exclusiveMaximum') {
+      if (typeof v === 'number' && out.maximum === undefined) {
+        out.maximum = isInteger ? Math.ceil(v) - 1 : v;
+      }
+      continue;
+    }
+    if (k === 'properties' && v && typeof v === 'object' && !Array.isArray(v)) {
+      out.properties = cleanGeminiSchema(v, true);
+      continue;
+    }
     if (k === 'type' && Array.isArray(v)) {
       const nonNull = v.find(t => t !== 'null') ?? 'string';
       out.type = String(nonNull).toUpperCase();
@@ -330,20 +356,25 @@ function cleanGeminiSchema(node: unknown): unknown {
       out.type = v.toUpperCase();
       continue;
     }
-    out[k] = cleanGeminiSchema(v);
+    out[k] = cleanGeminiSchema(v, false);
   }
   return out;
 }
 
-function safeJsonParse(raw: unknown): Record<string, unknown> {
-  if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw as Record<string, unknown>;
+function safeJsonParse(raw: unknown): { args: Record<string, unknown>; parseError?: string } {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) return { args: raw as Record<string, unknown> };
   if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return { args: {} };
     try {
-      const parsed = JSON.parse(raw);
-      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
-    } catch { return {}; }
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return { args: parsed as Record<string, unknown> };
+      return { args: {}, parseError: '도구 인자 JSON은 객체여야 합니다.' };
+    } catch {
+      return { args: {}, parseError: '도구 인자 JSON이 잘렸거나 형식이 올바르지 않아요 (maxTokens 부족 가능성). 올바른 JSON 객체로 다시 호출해 주세요.' };
+    }
   }
-  return {};
+  return { args: {} };
 }
 
 class ProviderHttpError extends Error {
@@ -364,8 +395,8 @@ function isRetryableProviderError(error: unknown, userSignal: AbortSignal): bool
     const name = error.name || '';
     const msg = `${error.message} ${String((error as { cause?: unknown }).cause ?? '')}`.toLowerCase();
     if (/unexpected redirect/i.test(msg)) return false;
-    if (name === 'TimeoutError' || name === 'AbortError' || name === 'TypeError') return true;
-    if (/fetch failed|econnreset|etimedout|enotfound|eai_again|econnrefused|enetunreach|ehostunreach|epipe|socket|network|timeout|aborted|terminated|premature close|other side closed/i.test(msg)) {
+    if (name === 'TimeoutError' || name === 'AbortError') return true;
+    if (/fetch failed|failed to fetch|econnreset|etimedout|enotfound|eai_again|econnrefused|enetunreach|ehostunreach|epipe|socket|network|timeout|aborted|terminated|premature close|other side closed/i.test(msg)) {
       return true;
     }
   }
@@ -458,11 +489,15 @@ async function callProviderTurn(
     const text = typeof msg.content === 'string'
       ? msg.content
       : Array.isArray(msg.content) ? msg.content.map(p => p?.text ?? '').join('') : '';
-    const toolCalls: ProviderToolCall[] = (msg.tool_calls ?? []).map((tc, i) => ({
-      id: tc.id || `call_${i}_${Date.now()}`,
-      name: tc.function?.name || '',
-      args: safeJsonParse(tc.function?.arguments),
-    })).filter(tc => tc.name);
+    const toolCalls: ProviderToolCall[] = (msg.tool_calls ?? []).map((tc, i) => {
+      const parsed = safeJsonParse(tc.function?.arguments);
+      return {
+        id: tc.id || `call_${i}_${Date.now()}`,
+        name: tc.function?.name || '',
+        args: parsed.args,
+        ...(parsed.parseError ? { parseError: parsed.parseError } : {}),
+      };
+    }).filter(tc => tc.name);
     const inputTokens = json.usage?.prompt_tokens ?? 0;
     const outputTokens = json.usage?.completion_tokens ?? 0;
     const totalTokens = json.usage?.total_tokens ?? (inputTokens + outputTokens);
@@ -476,7 +511,8 @@ async function callProviderTurn(
   }
 
   if (provider === 'gemini') {
-    const endpoint = `${root}/models/${encodeURIComponent(model)}:generateContent`;
+    const cleanModel = model.trim().replace(/^models\//i, '');
+    const endpoint = `${root}/models/${encodeURIComponent(cleanModel)}:generateContent`;
     const generationConfig: Record<string, unknown> = {
       ...(temp !== undefined ? { temperature: temp } : {}),
       ...(topP !== undefined ? { topP } : {}),
@@ -519,7 +555,7 @@ async function callProviderTurn(
       throw new ProviderHttpError(res.status, `Gemini API 오류 (${res.status}): ${sanitizeMessage(errText || res.statusText, apiKey)}`);
     }
     const json = await res.json() as {
-      candidates?: Array<{ finishReason?: string; content?: { role?: string; parts?: Array<{ text?: string; functionCall?: { name?: string; args?: Record<string, unknown> } }> } }>;
+      candidates?: Array<{ finishReason?: string; content?: { role?: string; parts?: Array<{ text?: string; thought?: boolean; functionCall?: { name?: string; args?: Record<string, unknown> } }> } }>;
       usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; totalTokenCount?: number };
     };
     const cand = json.candidates?.[0];
@@ -529,10 +565,18 @@ async function callProviderTurn(
       throw new Error('Gemini API 응답에 후보 콘텐츠가 없습니다.');
     }
     const parts = content.parts ?? [];
-    const text = parts.filter(p => typeof p.text === 'string').map(p => p.text!).join('\n');
+    const text = parts.filter(p => typeof p.text === 'string' && !p.thought).map(p => p.text!).join('\n');
     const toolCalls: ProviderToolCall[] = parts
       .filter(p => p.functionCall?.name)
-      .map((p, i) => ({ id: `gem_${i}_${Date.now()}`, name: p.functionCall!.name!, args: safeJsonParse(p.functionCall!.args) }));
+      .map((p, i) => {
+        const parsed = safeJsonParse(p.functionCall!.args);
+        return {
+          id: `gem_${i}_${Date.now()}`,
+          name: p.functionCall!.name!,
+          args: parsed.args,
+          ...(parsed.parseError ? { parseError: parsed.parseError } : {}),
+        };
+      });
     const inputTokens = json.usageMetadata?.promptTokenCount ?? 0;
     const outputTokens = json.usageMetadata?.candidatesTokenCount ?? 0;
     const totalTokens = json.usageMetadata?.totalTokenCount ?? (inputTokens + outputTokens);
@@ -547,14 +591,15 @@ async function callProviderTurn(
 
   // anthropic
   const endpoint = root.endsWith('/messages') ? root : `${root}/messages`;
-  const useClaudeThinking = effort && effort !== 'none';
+  const resolvedMaxTokens = maxTokens ?? 8192;
+  const useClaudeThinking = Boolean(effort && effort !== 'none' && resolvedMaxTokens > 1);
   const body: Record<string, unknown> = {
     model,
-    max_tokens: maxTokens ?? 8192,
+    max_tokens: resolvedMaxTokens,
     system: systemPrompt,
     messages,
     ...(useClaudeThinking
-      ? { thinking: { type: 'enabled', budget_tokens: Math.min(effort === 'low' ? 1024 : effort === 'medium' ? 2048 : 4096, (maxTokens ?? 8192) - 1) } }
+      ? { thinking: { type: 'enabled', budget_tokens: Math.min(effort === 'low' ? 1024 : effort === 'medium' ? 2048 : 4096, resolvedMaxTokens - 1) } }
       : { ...(temp !== undefined ? { temperature: temp } : {}), ...(topP !== undefined ? { top_p: topP } : {}) }),
     ...(tools.length ? {
       tools: tools.map(t => ({ name: t.name, description: t.description, input_schema: t.parameters })),
@@ -584,7 +629,10 @@ async function callProviderTurn(
   const text = blocks.filter(b => b.type === 'text' && b.text).map(b => b.text!).join('\n');
   const toolCalls: ProviderToolCall[] = blocks
     .filter(b => b.type === 'tool_use' && b.name)
-    .map((b, i) => ({ id: b.id || `ant_${i}_${Date.now()}`, name: b.name!, args: safeJsonParse(b.input) }));
+    .map((b, i) => {
+      const parsed = safeJsonParse(b.input);
+      return { id: b.id || `ant_${i}_${Date.now()}`, name: b.name!, args: parsed.args, ...(parsed.parseError ? { parseError: parsed.parseError } : {}) };
+    });
   const inputTokens = json.usage?.input_tokens ?? 0;
   const outputTokens = json.usage?.output_tokens ?? 0;
   return {
@@ -624,8 +672,9 @@ function buildStructuredMessagesWithRisu(
   studio: Studio,
   baseSystemPrompt: string,
   conversation: Array<{ role: 'user' | 'assistant'; content: string }>,
+  externalMcp = false,
 ): { systemPrompt: string; messages: unknown[]; afterChatMessages: RisuStructuredMessage[] } {
-  const activeRisu = studio.store.getActiveRisuPreset(Boolean(studio.store.settings.allowMcpAgentCall));
+  const activeRisu = studio.store.getActiveRisuPreset(Boolean(studio.store.settings.allowMcpAgentCall || externalMcp));
   const risu = activeRisu ? renderRisuPresetMessages(activeRisu) : null;
   const before: RisuStructuredMessage[] = risu ? [...risu.beforeChat] : [];
   const afterChatMessages: RisuStructuredMessage[] = risu ? [...risu.afterChat] : [];
@@ -694,8 +743,9 @@ function attachAfterChatForTurn(provider: LlmProviderKind, messages: unknown[], 
   }
   const tailText = afterChatMessages.map(m => m.content).join('\n\n');
   if (provider === 'gemini') {
-    const last = messages[messages.length - 1] as { role?: string; parts?: unknown[] } | undefined;
+    const last = messages[messages.length - 1] as { role?: string; parts?: Array<Record<string, unknown>> } | undefined;
     if (last && last.role === 'user' && Array.isArray(last.parts)) {
+      if (last.parts.some(p => 'functionResponse' in p)) return messages;
       return [...messages.slice(0, -1), { role: 'user', parts: [...last.parts, { text: tailText }] }];
     }
     return [...messages, { role: 'user', parts: [{ text: tailText }] }];
@@ -905,14 +955,7 @@ async function executeAgentTool(studio: Studio, tool: string, args: Record<strin
             existingCharacterNaturalLanguage: brief.existingCharacterNaturalLanguage,
             existingNegativeTags: brief.existingNegativeTags,
             existingDesign: brief.existingDesign,
-            requiredPresets: brief.requiredPresets.map(p => ({
-              key: p.key,
-              label: p.label,
-              existingPrompt: p.existingPrompt,
-              existingFraming: p.existingFraming,
-              existingBackground: p.existingBackground,
-              hasImage: p.hasImage,
-            })),
+            requiredPresets: brief.requiredPresets,
             availableModules: brief.availableModules,
           },
         };
@@ -932,7 +975,20 @@ async function executeAgentTool(studio: Studio, tool: string, args: Record<strin
       case 'apply_character_plan': {
         const plan = agentPlanSchema.parse(args);
         const saved = studio.saveAgentPlan(plan);
-        return { ok: true, body: { ok: true, projectId: saved.id, revision: saved.revision, presetCount: saved.presets.length, promptReview: inspectPromptPlan(plan, studio.resolveProjectSettings(saved)) } };
+        const settings = studio.resolveProjectSettings(saved);
+        return {
+          ok: true,
+          body: {
+            ok: true,
+            projectId: saved.id,
+            revision: saved.revision,
+            sourceRevision: saved.revision,
+            sourceFingerprint: designSourceFingerprint(saved),
+            promptContextFingerprint: promptContextFingerprint(settings),
+            presetCount: saved.presets.length,
+            promptReview: inspectPromptPlan(plan, settings),
+          },
+        };
       }
       case 'read_character': {
         const { projectId } = z.object({ projectId: z.string().min(1) }).strict().parse(args);
@@ -992,6 +1048,7 @@ export class LlmAgentManager {
 
   private persist(studio: Studio, state: LlmRunState) {
     if (this.deletedRunIds.has(state.id)) return;
+    if (this.runs.has(state.id) && this.runs.get(state.id)?.state !== state) return;
     this.updateResumable(state);
     try { studio.store.saveLlmRun(state); } catch { /* ignore if store already closed during test teardown */ }
   }
@@ -1082,7 +1139,7 @@ export class LlmAgentManager {
     }
   }
 
-  startRun(studio: Studio, rawInput: unknown): LlmRunState {
+  startRun(studio: Studio, rawInput: unknown, internalOptions: { externalMcp?: boolean } = {}): LlmRunState {
     const input = llmRunStartSchema.parse(rawInput);
     const profiles = studio.store.listLlmProfiles();
     const baseProfile: LlmProfile | undefined = input.profileId
@@ -1131,6 +1188,7 @@ export class LlmAgentManager {
         completedProjects: 0,
         failedProjects: 0,
         usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+        externalMcp: internalOptions.externalMcp === true,
         messages: [{ role: 'user', content: input.instruction, at: ts }],
         steps: [{ at: ts, kind: 'info', summary: `${profile.name} (${profile.model})로 자유 에이전트 대화를 시작했어요.` }],
         reply: '',
@@ -1169,6 +1227,7 @@ export class LlmAgentManager {
       completedProjects: 0,
       failedProjects: 0,
       usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+      externalMcp: internalOptions.externalMcp === true,
       steps: [{ at: now(), kind: 'info', summary: `${profile.name} (${profile.model})로 ${targets.length}명 작업을 시작했어요.` }],
       reply: '',
     };
@@ -1186,6 +1245,7 @@ export class LlmAgentManager {
   sendMessage(studio: Studio, runId: string, rawInput: unknown): LlmRunState {
     const input = llmRunMessageSchema.parse(rawInput);
     const existing = this.getRun(studio, runId);
+    if (existing.mode !== 'chat') throw new StudioError('자유 대화(chat) 실행에만 후속 메시지를 보낼 수 있어요.', 400);
     if (existing.status === 'running') throw new StudioError('이미 응답을 생성 중입니다. 완료되거나 중단한 뒤 이어서 보내 주세요.', 409);
 
     const profiles = studio.store.listLlmProfiles();
@@ -1256,15 +1316,20 @@ export class LlmAgentManager {
         studio,
         baseSystemPrompt,
         history.map(m => ({ role: m.role, content: m.content })),
+        state.externalMcp === true,
       );
 
       let finalReply = '';
       let lastFinishReason: string | undefined;
       let nudgedAfterEmpty = false;
       let executedAnyTool = false;
+      const maxTurns = Math.min(30, Math.max(1, Math.trunc(profile.maxTurns || 8)));
 
-      for (;;) {
+      for (let turn = 0; ; turn++) {
         if (signal.aborted) throw new Error('작업이 중단되었습니다.');
+        if (turn >= maxTurns) {
+          throw new StudioError(`최대 도구 호출 턴 수(${maxTurns}회)에 도달해 대화를 마쳤어요. 요청을 나누거나 LLM 설정의 최대 턴 수를 늘려 주세요.`, 400);
+        }
         const turnMessages = attachAfterChatForTurn(profile.provider, messages, afterChatMessages);
         const res = await this.callTurnWithSleepRetry(studio, profile, apiKey, undefined, systemPrompt, turnMessages, tools, state, signal);
         lastFinishReason = res.finishReason;
@@ -1298,7 +1363,9 @@ export class LlmAgentManager {
           if (signal.aborted) throw new Error('작업이 중단되었습니다.');
           this.pushStep(state, { kind: 'tool_call', tool: tc.name, summary: `${tc.name} 호출` });
           this.persist(studio, state);
-          const result = await executeAgentTool(studio, tc.name, tc.args, state.allowQueueGeneration);
+          const result = tc.parseError
+            ? { ok: false, body: { error: tc.parseError } }
+            : await executeAgentTool(studio, tc.name, tc.args, state.allowQueueGeneration);
           const resultJson = JSON.stringify(result.body);
           this.pushStep(state, {
             kind: result.ok ? 'tool_result' : 'error',
@@ -1514,10 +1581,13 @@ export class LlmAgentManager {
       studio,
       baseSystemPrompt,
       [{ role: 'user', content: userText }],
+      state.externalMcp === true,
     );
 
     let finalReply = '';
-    for (;;) {
+    let planSaved = false;
+    const maxTurns = Math.min(30, Math.max(1, Math.trunc(profile.maxTurns || 8)));
+    for (let turn = 0; turn < maxTurns; turn++) {
       if (signal.aborted) throw new Error('작업이 중단되었습니다.');
       const turnMessages = attachAfterChatForTurn(profile.provider, messages, afterChatMessages);
       const res = await this.callTurnWithSleepRetry(studio, profile, apiKey, project, systemPrompt, turnMessages, tools, state, signal);
@@ -1543,7 +1613,10 @@ export class LlmAgentManager {
       for (const tc of res.toolCalls) {
         if (signal.aborted) throw new Error('작업이 중단되었습니다.');
         this.pushStep(state, { kind: 'tool_call', projectId: project.id, projectName: project.name, tool: tc.name, summary: `${tc.name} 호출` });
-        const result = await executeAgentTool(studio, tc.name, tc.args, allowQueueGeneration);
+        const result = tc.parseError
+          ? { ok: false, body: { error: tc.parseError } }
+          : await executeAgentTool(studio, tc.name, tc.args, allowQueueGeneration);
+        if (tc.name === 'apply_character_plan' && result.ok) planSaved = true;
         const resultJson = JSON.stringify(result.body);
         this.pushStep(state, {
           kind: result.ok ? 'tool_result' : 'error',
@@ -1563,6 +1636,12 @@ export class LlmAgentManager {
       if (profile.provider === 'gemini') messages.push({ role: 'user', parts: geminiResponses });
       if (profile.provider === 'anthropic') messages.push({ role: 'user', content: anthropicResponses });
     }
+    if (planSaved) {
+      const doneMsg = finalReply || `설계안을 저장한 뒤 최대 턴 수(${maxTurns}회)에 도달해 마쳤어요.`;
+      this.pushStep(state, { kind: 'assistant', projectId: project.id, projectName: project.name, summary: doneMsg });
+      return doneMsg;
+    }
+    throw new StudioError(`최대 도구 호출 턴 수(${maxTurns}회) 내에 캐릭터 설계안(apply_character_plan)을 완성하지 못했어요.`, 400);
   }
 
   private async executeRun(

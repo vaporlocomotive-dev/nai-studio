@@ -1,5 +1,4 @@
 import { Check } from 'lucide-react';
-import { Button, Dialog } from './components';
 
 export type ThemeId = 'cool' | 'soft' | 'romantic' | 'natural' | 'warm' | 'vintage' | 'popular' | 'futuristic' | 'exclusive' | 'dark';
 
@@ -69,14 +68,4 @@ export function ThemePickerPanel({ current, onSelect }: {
       <div className="theme-grid">{darkThemes.map(renderCard)}</div>
     </section>
   </div>;
-}
-
-export function ThemePickerDialog({ current, onSelect, onClose }: {
-  current: ThemeId;
-  onSelect: (theme: ThemeId) => void;
-  onClose: () => void;
-}) {
-  return <Dialog className="theme-dialog" title="컬러 테마 설정" subtitle="클릭하는 즉시 작업실 전체 색상이 실시간으로 바뀌어요!" onClose={onClose} footer={<Button variant="primary" onClick={onClose}>완료</Button>}>
-    <ThemePickerPanel current={current} onSelect={onSelect} />
-  </Dialog>;
 }

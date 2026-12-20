@@ -79,10 +79,10 @@ try {
   await send('Page.addScriptToEvaluateOnNewDocument',{source:"window.__copied = []; window.__rejectClipboard = false; Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async text => { if (window.__rejectClipboard) throw new Error('Clipboard blocked by UI test'); window.__copied.push(text); } } });"});
   await send('Page.navigate',{url});
   await until("document.querySelectorAll('[data-preset-id]').length === 16");
-  const copyButton="[...document.querySelectorAll('.selection-actions button')].find(b => b.textContent.includes('Codex에 요청'))";
-  assert.equal(await evaluate(`${copyButton}.disabled`),true,'no selected images means disabled');
+  assert.equal(await evaluate("!document.querySelector('.selection-actions')"),true,'selection actions hidden when nothing selected');
+  const copyButton="[...document.querySelectorAll('.selection-actions button')].find(b => b.textContent.includes('Codex 수정'))";
   for(const preset of project.presets.slice(0,2))await evaluate(`document.querySelector('[data-preset-id="${preset.id}"] input[type="checkbox"]').click()`);
-  await until(`${copyButton}.disabled === false`);
+  await until(`!!document.querySelector('.selection-actions') && ${copyButton}?.disabled === false`);
   await evaluate(`${copyButton}.click()`);await until('window.__copied.length === 1');
   const copied=await evaluate('window.__copied[0]');
   const targets=JSON.parse(copied.slice(copied.indexOf('[\n')));

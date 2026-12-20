@@ -20,13 +20,14 @@ const sourceBadge: Record<SnapshotSource, string> = {
   'pre-rollback': '롤백 직전 백업',
 };
 
-export function RollbackDialog({ state, project, preset, folderId, folderName, initialTab = 'character', refresh, onClose }: {
+export function RollbackDialog({ state, project, preset, folderId, folderName, initialTab = 'character', onRolledBack, refresh, onClose }: {
   state: StudioState;
   project?: Project;
   preset?: Preset;
   folderId: string | null;
   folderName: string;
   initialTab?: RollbackTab;
+  onRolledBack?: () => void;
   refresh: () => Promise<void>;
   onClose: () => void;
 }) {
@@ -45,23 +46,28 @@ export function RollbackDialog({ state, project, preset, folderId, folderName, i
 
   const folderRouteKey = folderId ?? 'unfiled';
 
-  async function loadAll() {
+  async function loadAll(isCancelled?: () => boolean) {
     setLoading(true);
     try {
       const [projSnaps, foldSum] = await Promise.all([
         project ? api<ProjectSnapshot[]>(`/api/projects/${project.id}/snapshots`) : Promise.resolve([]),
         api<FolderRollbackSummary>(`/api/folders/${folderRouteKey}/snapshots`),
       ]);
+      if (isCancelled?.()) return;
       setSnapshots(projSnaps);
       setFolderSummary(foldSum);
     } catch (error) {
-      task.setError(error instanceof Error ? error.message : '롤백 기록을 불러오지 못했어요.');
+      if (!isCancelled?.()) task.setError(error instanceof Error ? error.message : '롤백 기록을 불러오지 못했어요.');
     } finally {
-      setLoading(false);
+      if (!isCancelled?.()) setLoading(false);
     }
   }
 
-  useEffect(() => { void loadAll(); }, [project?.id, folderRouteKey]);
+  useEffect(() => {
+    let cancelled = false;
+    void loadAll(() => cancelled);
+    return () => { cancelled = true; };
+  }, [project?.id, folderRouteKey]);
 
   const styleNameOf = (id?: string | null) => id ? (state.styles.find(s => s.id === id)?.name ?? '삭제된 화풍') : '스튜디오 기본 화풍';
 
@@ -136,6 +142,7 @@ export function RollbackDialog({ state, project, preset, folderId, folderName, i
                   <div className="button-row end">
                     <Button variant="primary" busy={task.busy} onClick={() => void task.run(async () => {
                       await api(`/api/projects/${project.id}/rollback`, 'POST', { snapshotId: snap.id, restoreImageSelections: restoreImages });
+                      onRolledBack?.();
                       setNotice(`‘${snap.label}’ 시점으로 캐릭터 전체를 롤백했어요! (롤백 직전 상태도 자동 백업됨)`);
                       await loadAll();
                     })}><RotateCcw size={14} />이 시점으로 캐릭터 전체 롤백</Button>
@@ -178,6 +185,7 @@ export function RollbackDialog({ state, project, preset, folderId, folderName, i
                   <div className="button-row end">
                     <Button variant="primary" busy={task.busy} onClick={() => void task.run(async () => {
                       await api(`/api/projects/${project.id}/rollback`, 'POST', { snapshotId: snap.id, presetKey: preset.key, restoreImageSelections: restoreImages });
+                      onRolledBack?.();
                       setNotice(`‘${preset.label}’ 프리셋만 ‘${snap.label}’ 시점으로 롤백했어요!`);
                       await loadAll();
                     })}><RotateCcw size={14} />이 프리셋만 롤백</Button>
@@ -208,6 +216,7 @@ export function RollbackDialog({ state, project, preset, folderId, folderName, i
             <div className="button-row end">
               <Button variant="primary" busy={task.busy} disabled={folderSummary.lastAiEligible.length === 0} onClick={() => void task.run(async () => {
                 const res = await api<{ restored: number; skipped: number }>(`/api/folders/${folderRouteKey}/rollback`, 'POST', { mode: 'last-ai', restoreImageSelections: restoreImages });
+                onRolledBack?.();
                 setNotice(`폴더 내 ${res.restored}명 캐릭터를 마지막 AI 작업 직전으로 일괄 롤백했어요! (롤백 직전 상태도 폴더 백업으로 자동 저장됨)`);
                 await loadAll();
               })}><RotateCcw size={15} />마지막 AI 작업 직전으로 폴더 전체 롤백 ({folderSummary.lastAiEligible.length}명)</Button>
@@ -245,6 +254,7 @@ export function RollbackDialog({ state, project, preset, folderId, folderName, i
                     <div className="button-row end">
                       <Button variant="primary" busy={task.busy} onClick={() => void task.run(async () => {
                         const res = await api<{ restored: number }>(`/api/folders/${folderRouteKey}/rollback`, 'POST', { mode: 'batch', batchId: batch.batchId, restoreImageSelections: restoreImages });
+                        onRolledBack?.();
                         setNotice(`‘${batch.label}’ 시점으로 폴더 내 ${res.restored}명을 롤백했어요!`);
                         await loadAll();
                       })}><RotateCcw size={14} />이 시점으로 폴더 롤백</Button>

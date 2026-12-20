@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { open, realpath, unlink } from 'node:fs/promises';
+import { lstat, open, realpath, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
 import { z } from 'zod';
@@ -41,13 +41,59 @@ function context(studio: Studio, sourceAssetId: string) {
   return { asset, project, preset, lockedSettings, contextToken };
 }
 
-async function readLocalImage(filename: string, maxBytes = MAX_FILE_BYTES) {
+async function isInsideAnyDir(realTarget: string, dirs: readonly string[]): Promise<boolean> {
+  const isWin = process.platform === 'win32';
+  const normTarget = isWin ? realTarget.toLowerCase() : realTarget;
+  for (const dir of dirs) {
+    const resolvedDir = await realpath(dir).catch(() => path.resolve(dir));
+    const normDir = isWin ? resolvedDir.toLowerCase() : resolvedDir;
+    if (normTarget === normDir || normTarget.startsWith(normDir + path.sep)) return true;
+  }
+  return false;
+}
+
+const BLOCKED_DATA_FILES = new Set(['studio.sqlite', 'studio.sqlite-wal', 'studio.sqlite-shm', 'vault.key', 'vault.dpapi', 'mcp-token', 'http-mcp-token', 'server.lock']);
+
+export async function assertSafeLocalImportPath(filename: string, studio: Studio): Promise<string> {
+  assertNoNullByte(filename);
+  if (!path.isAbsolute(filename) || /^(?:\\\\|\/\/)/.test(filename) || /^\\\\[.?]\\/.test(filename)) throw new StudioError('파일 경로는 이 PC의 절대 경로로 지정하세요.');
+  const segments = path.resolve(filename).split(/[\\/]+/).filter(Boolean);
+  if (segments.some(seg => seg.startsWith('.') && seg !== '.' && seg !== '..')) throw new StudioError('숨김 디렉터리나 숨김 파일은 가져올 수 없습니다.');
+  let linkInfo: Awaited<ReturnType<typeof lstat>>;
+  try {
+    linkInfo = await lstat(filename);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new StudioError('가져올 파일을 찾을 수 없습니다.', 404);
+    throw error;
+  }
+  if (linkInfo.isSymbolicLink()) throw new StudioError('심볼릭 링크 파일은 가져올 수 없습니다.');
+  const real = await realpath(filename);
+  if (/^(?:\\\\|\/\/)/.test(real) || /^\\\\[.?]\\/.test(real)) throw new StudioError('파일 경로는 이 PC의 절대 경로로 지정하세요.');
+  const realSegments = real.split(/[\\/]+/).filter(Boolean);
+  if (realSegments.some(seg => seg.startsWith('.') && seg !== '.' && seg !== '..')) throw new StudioError('숨김 디렉터리나 숨김 파일은 가져올 수 없습니다.');
+  const realDataDir = await realpath(studio.store.dataDir).catch(() => path.resolve(studio.store.dataDir));
+  if (await isInsideAnyDir(real, [studio.store.assetsDir, studio.store.importsDir, studio.store.exportsDir])) {
+    throw new StudioError('스튜디오 내부 저장 폴더의 파일은 직접 지정할 수 없습니다.');
+  }
+  const isWin = process.platform === 'win32';
+  const normReal = isWin ? real.toLowerCase() : real;
+  const normData = isWin ? realDataDir.toLowerCase() : realDataDir;
+  if (normReal === normData || normReal.startsWith(normData + path.sep)) {
+    const base = path.basename(real).toLowerCase();
+    if (BLOCKED_DATA_FILES.has(base) || normReal.includes(`${path.sep}restore-stage-`) || base.startsWith('studio.sqlite')) {
+      throw new StudioError('스튜디오 내부 설정·인증 파일은 접근할 수 없습니다.');
+    }
+  }
+  return real;
+}
+
+async function readLocalImage(filename: string, maxBytes = MAX_FILE_BYTES, studio?: Studio) {
   assertNoNullByte(filename);
   if (!path.isAbsolute(filename) || /^(?:\\\\|\/\/)/.test(filename) || /^\\\\[.?]\\/.test(filename)) throw new StudioError('이미지는 이 PC의 절대 파일 경로로 지정하세요.');
   if (!/\.(png|jpe?g|webp)$/i.test(filename)) throw new StudioError('PNG, JPEG, WebP 이미지 파일만 가져올 수 있습니다.');
   let realPath: string;
   try {
-    realPath = await realpath(filename);
+    realPath = studio ? await assertSafeLocalImportPath(filename, studio) : await realpath(filename);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new StudioError('이미지 파일을 찾을 수 없습니다.', 404);
     throw error;
@@ -90,7 +136,27 @@ async function validateImage(buffer: Buffer) {
   return metadata;
 }
 
-export async function getAssetForEdit(studio: Studio, args: unknown) {
+type AssetForEditResult = {
+  assetId: string;
+  projectId: string;
+  presetId: string;
+  contextToken: string;
+  sourcePath?: string;
+  asset: { id: string; filename: string; width: number; height: number; mime: string; kind: Asset['kind']; url: string };
+  project: {
+    id: string; name: string; exportName: string; revision: number; sheet: string;
+    design: ReturnType<typeof context>['project']['design'];
+    characterTags: string; characterNaturalLanguage: string | undefined; negativeTags: string;
+  };
+  preset: ReturnType<typeof context>['preset'];
+  lockedSettings: ReturnType<typeof context>['lockedSettings'];
+  instructions: string;
+  preview: { mimeType: 'image/webp'; data: string };
+};
+
+export async function getAssetForEdit(studio: Studio, args: unknown, options: { allowSourcePath: false }): Promise<Omit<AssetForEditResult, 'sourcePath'>>;
+export async function getAssetForEdit(studio: Studio, args: unknown, options?: { allowSourcePath?: boolean }): Promise<AssetForEditResult & { sourcePath: string }>;
+export async function getAssetForEdit(studio: Studio, args: unknown, options: { allowSourcePath?: boolean } = {}): Promise<AssetForEditResult> {
   const input = getAssetForEditSchema.parse(args);
   const { asset, project, preset, lockedSettings, contextToken } = context(studio, input.assetId);
   const sourcePath = path.resolve(studio.assetPath(asset.id));
@@ -99,7 +165,8 @@ export async function getAssetForEdit(studio: Studio, args: unknown) {
   const preview = await sharp(buffer, { limitInputPixels: MAX_PIXELS, failOn: 'error' })
     .rotate().resize({ width: 1024, height: 1024, fit: 'inside', withoutEnlargement: true }).webp({ quality: 85 }).toBuffer();
   return {
-    assetId: asset.id, projectId: project.id, presetId: preset.id, contextToken, sourcePath,
+    assetId: asset.id, projectId: project.id, presetId: preset.id, contextToken,
+    ...(options.allowSourcePath === false ? {} : { sourcePath }),
     asset: { id: asset.id, filename: asset.filename, width: asset.width, height: asset.height, mime: asset.mime, kind: asset.kind, url: asset.url },
     project: { id: project.id, name: project.name, exportName: project.exportName, revision: project.revision, sheet: project.sheet, design: project.design, characterTags: project.characterTags, characterNaturalLanguage: project.characterNaturalLanguage, negativeTags: project.negativeTags },
     preset, lockedSettings,
@@ -112,7 +179,7 @@ export async function importEditedAsset(studio: Studio, args: unknown) {
   const input = importEditedAssetSchema.parse(args);
   if (Number(input.imagePath !== undefined) + Number(input.imageBase64 !== undefined) !== 1) throw new StudioError('imagePath 또는 imageBase64 중 하나만 지정하세요.');
   const original = context(studio, input.sourceAssetId);
-  const buffer = input.imagePath ? await readLocalImage(input.imagePath) : decodeInlineImage(input.imageBase64!);
+  const buffer = input.imagePath ? await readLocalImage(input.imagePath, MAX_FILE_BYTES, studio) : decodeInlineImage(input.imageBase64!);
   const metadata = await validateImage(buffer);
   // Reject deletions before saving anything, then check again after saveAsset's asynchronous IO.
   context(studio, input.sourceAssetId);

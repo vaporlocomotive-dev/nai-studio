@@ -69,6 +69,7 @@ export function AgentDialog({
   const task = useTask();
   const prevStatusRef = useRef<string | null>(null);
   const chatScrollRef = useRef<HTMLDivElement>(null);
+  const syncingRef = useRef(false);
 
   const enabledModules = useMemo(() => (state.modules ?? []).filter(m => m.enabled), [state.modules]);
 
@@ -123,9 +124,19 @@ export function AgentDialog({
   }, []);
 
   useEffect(() => {
+    const valid = new Set(folderProjects.map(p => p.id));
+    setSelectedIds(prev => {
+      const next = prev.filter(id => valid.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [folderProjects]);
+
+  useEffect(() => {
     if (!activeRun || activeRun.status !== 'running') return;
     let disposed = false;
     const syncRun = () => {
+      if (syncingRef.current) return;
+      syncingRef.current = true;
       void api<LlmRunState>(`/api/llm/runs/${activeRun.id}`).then(next => {
         if (disposed) return;
         setActiveRun(next);
@@ -134,7 +145,7 @@ export function AgentDialog({
           prevStatusRef.current = next.status;
           void refresh();
         }
-      }).catch(() => {});
+      }).catch(() => {}).finally(() => { syncingRef.current = false; });
     };
     const timer = setInterval(syncRun, 550);
     const onWake = () => { if (document.visibilityState === 'visible') syncRun(); };
@@ -161,7 +172,7 @@ export function AgentDialog({
 
   const sendChat = async () => {
     const text = chatInput.trim();
-    if (!text || isRunning) return;
+    if (!text || isRunning || task.busy) return;
     const tuning = { serviceTier, temperature, reasoningEffort };
     await task.run(async () => {
       let next: LlmRunState;
@@ -191,7 +202,7 @@ export function AgentDialog({
   };
 
   const startFolderBatch = async () => {
-    if (!folderInstruction.trim() || !selectedIds.length || isRunning) return;
+    if (!folderInstruction.trim() || !selectedIds.length || isRunning || task.busy) return;
     await task.run(async () => {
       const started = await api<LlmRunState>('/api/llm/runs', 'POST', {
         profileId: profileId || undefined,

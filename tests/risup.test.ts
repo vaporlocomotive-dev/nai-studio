@@ -217,19 +217,15 @@ test('RisuAI preset HTTP import, variable toggle update, preview, and injection 
     assert.equal(capturedGemBody.safetySettings?.length, 4);
     assert.equal(capturedGemBody.safetySettings?.[0]?.threshold, 'BLOCK_ONLY_HIGH');
 
-    // 3. Also verify real .risup binary file if present locally
-    const realRisup = 'c:\\Users\\di007\\Downloads\\바드 프롬프트 젬4 1.1.risup';
-    if (existsSync(realRisup)) {
-      const parsedReal = parseRisuPresetFile('바드 프롬프트 젬4 1.1.risup', readFileSync(realRisup));
-      assert.equal(parsedReal.name, '바드 프롬프트 젬4 1.1');
-      assert.ok(parsedReal.controls.length >= 40);
-      assert.ok(parsedReal.blocks.length >= 100);
-      const renderedDefault = renderRisuPresetPrompt(parsedReal);
-      assert.ok(renderedDefault.activeBlockCount > 0);
-      parsedReal.variables.toggle_OOC = '1';
-      const renderedOoc = renderRisuPresetPrompt(parsedReal);
-      assert.notEqual(renderedDefault.rendered, renderedOoc.rendered);
-    }
+    // 3. Also verify bundled Nyoru-Studio-preset.risup binary file
+    const bundledRisup = path.resolve(import.meta.dirname, '..', 'presets', 'Nyoru-Studio-preset.risup');
+    assert.ok(existsSync(bundledRisup), 'bundled Nyoru-Studio-preset.risup must exist');
+    const parsedReal = parseRisuPresetFile('Nyoru-Studio-preset.risup', readFileSync(bundledRisup));
+    assert.ok(parsedReal.name.length > 0);
+    assert.ok(Array.isArray(parsedReal.controls));
+    assert.ok(parsedReal.blocks.length > 0);
+    const renderedReal = renderRisuPresetPrompt(parsedReal);
+    assert.ok(renderedReal.activeBlockCount > 0);
 
     // 3.5 Verify enabling allowMcpAgentCall locks RisuAI preset endpoints (403) and blocks preset injection
     studio.saveSettings({ allowMcpAgentCall: true });

@@ -133,6 +133,7 @@ export interface LlmRunState {
   completedProjects: number;
   failedProjects: number;
   usage: { inputTokens: number; outputTokens: number; totalTokens: number };
+  externalMcp?: boolean;
   messages?: LlmChatMessage[];
   steps: LlmRunStep[];
   reply: string;
@@ -157,8 +158,8 @@ export interface Account {
   tier: number | null; quota: number | null; unavailable: boolean; anlas: number | null;
   status: 'unchecked' | 'ready' | 'exhausted' | 'invalid' | 'error'; checkedAt?: string; error?: string;
 }
-export type StyleGenerationSettings = Omit<Settings, 'stylePrompt' | 'qualityPrompt' | 'suffixPrompt' | 'negativePrompt'>;
-export interface StylePreset { id: string; name: string; stylePrompt: string; qualityPrompt: string; suffixPrompt: string; negativePrompt: string; generation?: Partial<StyleGenerationSettings>; source?: string; raw?: unknown }
+export type StyleGenerationSettings = Partial<Pick<Settings, 'model' | 'framing' | 'background' | 'backgroundPrompt' | 'width' | 'height' | 'steps' | 'guidance' | 'cfgRescale' | 'sampler' | 'seed' | 'addQualityTags'>>;
+export interface StylePreset { id: string; name: string; stylePrompt: string; qualityPrompt: string; suffixPrompt: string; negativePrompt: string; generation?: StyleGenerationSettings; source?: string; raw?: unknown }
 export interface GuideModule { id: string; name: string; description: string; content: string; enabled: boolean; builtin?: boolean; createdAt: string; updatedAt: string }
 export interface StudioState { settings: Settings; projects: Project[]; folders: ProjectFolder[]; assets: Asset[]; jobs: Job[]; accounts: Account[]; styles: StylePreset[]; modules: GuideModule[]; paused: boolean; activeAccountId: string | null }
 export interface ExportOptions { projectIds?: string[]; presetIds?: string[]; presetKeys?: string[]; assetIds?: string[]; quality?: number; maxSide?: number; folders?: boolean }

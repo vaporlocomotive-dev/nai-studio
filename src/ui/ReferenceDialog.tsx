@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, Check, ImagePlus, Images, Save, Trash2, Upload, X } from 'lucide-react';
-import type { Asset, Model, Project, Reference, StudioState } from '../shared/types';
+import type { Asset, Model, Project, Reference, Settings, StudioState } from '../shared/types';
 import { api } from './api';
 import { Button, Dialog, ErrorNotice, Field, IconButton, Toggle, useTask } from './components';
 
@@ -117,9 +117,10 @@ export function ReferenceItemControls({ draft, model, asset, onChange, onRemove 
   </div>;
 }
 
-export function ReferenceDialog({ project, state, refresh, onClose }: {
+export function ReferenceDialog({ project, state, effectiveSettings, refresh, onClose }: {
   project: Project;
   state: StudioState;
+  effectiveSettings?: Settings;
   refresh: () => Promise<void>;
   onClose: () => void;
 }) {
@@ -161,7 +162,7 @@ export function ReferenceDialog({ project, state, refresh, onClose }: {
   }, [sourceProject, assetMap]);
 
   const activeCount = drafts.filter(r => r.enabled).length;
-  const effectiveModel: Model = (project.stylePresetId ? state.styles.find(s => s.id === project.stylePresetId)?.generation?.model : undefined) ?? state.settings.model;
+  const effectiveModel: Model = effectiveSettings?.model ?? (project.stylePresetId ? state.styles.find(s => s.id === project.stylePresetId)?.generation?.model : undefined) ?? state.settings.model;
   const isV5 = effectiveModel.startsWith('v5');
   const modelLabel = effectiveModel.replace('v', 'V').replace('-', ' ');
 
@@ -189,18 +190,24 @@ export function ReferenceDialog({ project, state, refresh, onClose }: {
     const list = Array.from(files);
     void task.run(async () => {
       let currentRefs = [...drafts];
-      for (const file of list) {
-        if (currentRefs.length >= 16) break;
-        const form = new FormData();
-        form.append('file', file);
-        form.append('kind', 'reference');
-        const created = await api<Asset>(`/api/projects/${project.id}/assets`, 'POST', form);
-        const enabled = currentRefs.filter(r => r.enabled).length < 8;
-        currentRefs = [...currentRefs, { assetId: created.id, enabled, strength: 1, fidelity: 1, mode: 'character' }];
+      const initialCount = currentRefs.length;
+      try {
+        for (const file of list) {
+          if (currentRefs.length >= 16) break;
+          const form = new FormData();
+          form.append('file', file);
+          form.append('kind', 'reference');
+          const created = await api<Asset>(`/api/projects/${project.id}/assets`, 'POST', form);
+          const enabled = currentRefs.filter(r => r.enabled).length < 8;
+          currentRefs = [...currentRefs, { assetId: created.id, enabled, strength: 1, fidelity: 1, mode: 'character' }];
+        }
+      } finally {
+        if (currentRefs.length > initialCount) {
+          await api(`/api/projects/${project.id}`, 'PATCH', { references: currentRefs });
+          setDrafts(currentRefs);
+          setDirty(false);
+        }
       }
-      await api(`/api/projects/${project.id}`, 'PATCH', { references: currentRefs });
-      setDrafts(currentRefs);
-      setDirty(false);
     });
   }
 
@@ -217,7 +224,7 @@ export function ReferenceDialog({ project, state, refresh, onClose }: {
     className="reference-dialog"
     title={`레퍼런스 관리 · ${project.name}`}
     subtitle={`현재 모델(${modelLabel}) · 활성 ${activeCount}/8장 · 참고 이미지 1장당 생성마다 5 Anlas 사용`}
-    onClose={() => { if (dirty) void task.run(async () => { await saveDrafts(); onClose(); }); else onClose(); }}
+    onClose={onClose}
     footer={<>
       <span className="muted">{dirty ? '저장하지 않은 변경사항이 있어요' : `총 ${drafts.length}장 등록됨`}</span>
       <Button onClick={onClose}>닫기</Button>
