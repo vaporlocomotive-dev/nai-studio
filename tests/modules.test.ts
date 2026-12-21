@@ -457,7 +457,7 @@ test('style preset application and per-character resolution preserve global secu
         minQuotaPercent: 30,
         exportQuality: 55,
         exportMaxSide: 512,
-      },
+      } as StylePreset['generation'],
     });
 
     // User now locks down permissions and updates global app preferences

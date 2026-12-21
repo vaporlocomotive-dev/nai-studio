@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, realpathSync } from 'node:fs';
+import { lstatSync, realpathSync } from 'node:fs';
 import { lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
 
@@ -10,6 +10,12 @@ export function assertNoNullByte(value: string, message = '잘못된 파일 경�
   if (value.includes('\0')) {
     throw new Error(message);
   }
+}
+
+/** Reject UNC or Windows device namespace paths (e.g. \\server\share, \\.\, \\?\), including mixed slashes. */
+export function isUncOrDevicePath(value: string): boolean {
+  const normalized = value.replace(/\//g, '\\');
+  return normalized.startsWith('\\\\') || /^\\\?\?\\/.test(normalized);
 }
 
 /** Verify lexicographical path containment inside baseDir (excluding baseDir itself). */
@@ -53,7 +59,7 @@ export async function assertRealFileInsideDir(baseDir: string, targetPath: strin
   return realTarget;
 }
 
-/** Reject any symlink component inside the relative subpath under baseDir before writing. */
+/** Reject any symlink component (including dangling symlinks) inside the relative subpath under baseDir before writing. */
 export function assertNoSymlinkInSubpathSync(baseDir: string, targetPath: string): void {
   assertNoNullByte(baseDir);
   assertNoNullByte(targetPath);
@@ -68,13 +74,19 @@ export function assertNoSymlinkInSubpathSync(baseDir: string, targetPath: string
   for (const segment of rel.split(path.sep)) {
     if (!segment) continue;
     cur = path.join(cur, segment);
-    if (!existsSync(cur)) break;
-    if (lstatSync(cur).isSymbolicLink()) {
+    let info: ReturnType<typeof lstatSync>;
+    try {
+      info = lstatSync(cur);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') break;
+      throw error;
+    }
+    if (info.isSymbolicLink()) {
       throw new Error('심볼릭 링크 경로에는 쓸 수 없습니다.');
     }
     deepestExisting = cur;
   }
-  if (deepestExisting !== resolvedBase && existsSync(resolvedBase)) {
+  if (deepestExisting !== resolvedBase) {
     const realBase = realpathSync(resolvedBase);
     const realDeepest = realpathSync(deepestExisting);
     if (!isPathInsideDir(realBase, realDeepest)) {

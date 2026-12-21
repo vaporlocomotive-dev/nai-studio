@@ -7,22 +7,21 @@ import type { RollbackTab } from './RollbackDialog';
 import { Button, EmptyState, ErrorNotice, Field, IconButton, Toggle, useTask } from './components';
 import { CharacterDesignPanel, DesignRequestButton } from './DesignPanel';
 
-export function Inspector({ designFocus, project, preset, state, refresh, onRequestGenerate, onOpenReferences, onOpenRollback, onEdit, onPresetDeleted, onClose }: { designFocus?: number; project: Project; preset?: Preset; state: StudioState; refresh: () => Promise<void>; onRequestGenerate: RequestGenerateFn; onOpenReferences: () => void; onOpenRollback: (tab: RollbackTab) => void; onEdit: (asset: Asset) => void; onPresetDeleted: () => void; onClose: () => void }) {
+export function Inspector({ designFocus, project, preset, state, effectiveSettings, refresh, onRequestGenerate, onOpenReferences, onOpenRollback, onEdit, onPresetDeleted, onClose }: { designFocus?: number; project: Project; preset?: Preset; state: StudioState; effectiveSettings?: Settings; refresh: () => Promise<void>; onRequestGenerate: RequestGenerateFn; onOpenReferences: () => void; onOpenRollback: (tab: RollbackTab) => void; onEdit: (asset: Asset) => void; onPresetDeleted: () => void; onClose: () => void }) {
   const [tab, setTab] = useState<'preset' | 'character' | 'design'>('preset');
   useEffect(() => { if (preset) setTab('preset'); }, [preset?.id]);
   useEffect(() => { setTab(designFocus ? 'design' : 'preset'); }, [designFocus]);
   const projectStyle = project.stylePresetId ? state.styles.find(s => s.id === project.stylePresetId) ?? null : null;
-  const effectiveSettings: Settings = projectStyle
+  const settings: Settings = effectiveSettings ?? (projectStyle
     ? { ...state.settings, ...(projectStyle.generation ?? {}), stylePrompt: projectStyle.stylePrompt, qualityPrompt: projectStyle.qualityPrompt, suffixPrompt: projectStyle.suffixPrompt, negativePrompt: projectStyle.negativePrompt }
-    : state.settings;
-  const effectiveModel: Model = effectiveSettings.model;
-  return <aside className="inspector"><div className="inspector-tabs" role="tablist" aria-label="편집 대상"><button role="tab" aria-selected={tab === 'preset'} className={tab === 'preset' ? 'active' : ''} onClick={() => setTab('preset')}>감정 프리셋</button><button role="tab" aria-selected={tab === 'design'} className={tab === 'design' ? 'active' : ''} onClick={() => setTab('design')}>캐릭터 디자인</button><button role="tab" aria-selected={tab === 'character'} className={tab === 'character' ? 'active' : ''} onClick={() => setTab('character')}>캐릭터 시트</button><IconButton className="inspector-close-btn" label="편집 패널 닫기" onClick={onClose}><X size={16} /></IconButton></div><div className="inspector-body">{tab === 'preset' ? preset ? <PresetForm key={preset.id} project={project} preset={preset} state={state} effectiveSettings={effectiveSettings} refresh={refresh} onRequestGenerate={onRequestGenerate} onOpenRollback={onOpenRollback} onEdit={onEdit} onDeleted={onPresetDeleted} /> : <EmptyState icon={<ImagePlus size={25} />} title="프리셋을 선택하세요">에셋 타일을 누르면 감정 태그와 이미지를 편집할 수 있어요.</EmptyState> : tab === 'design' ? <CharacterDesignPanel key={project.id} project={project} model={effectiveModel} /> : <CharacterForm key={project.id} project={project} state={state} effectiveModel={effectiveModel} refresh={refresh} onOpenReferences={onOpenReferences} onOpenRollback={onOpenRollback} />}</div></aside>;
+    : state.settings);
+  const effectiveModel: Model = settings.model;
+  return <aside className="inspector"><div className="inspector-tabs" role="tablist" aria-label="편집 대상"><button role="tab" aria-selected={tab === 'preset'} className={tab === 'preset' ? 'active' : ''} onClick={() => setTab('preset')}>감정 프리셋</button><button role="tab" aria-selected={tab === 'design'} className={tab === 'design' ? 'active' : ''} onClick={() => setTab('design')}>캐릭터 디자인</button><button role="tab" aria-selected={tab === 'character'} className={tab === 'character' ? 'active' : ''} onClick={() => setTab('character')}>캐릭터 시트</button><IconButton className="inspector-close-btn" label="편집 패널 닫기" onClick={onClose}><X size={16} /></IconButton></div><div className="inspector-body">{tab === 'preset' ? preset ? <PresetForm key={preset.id} project={project} preset={preset} state={state} effectiveSettings={settings} effectiveModel={effectiveModel} refresh={refresh} onRequestGenerate={onRequestGenerate} onOpenRollback={onOpenRollback} onEdit={onEdit} onDeleted={onPresetDeleted} /> : <EmptyState icon={<ImagePlus size={25} />} title="프리셋을 선택하세요">에셋 타일을 누르면 감정 태그와 이미지를 편집할 수 있어요.</EmptyState> : tab === 'design' ? <CharacterDesignPanel key={project.id} project={project} model={effectiveModel} /> : <CharacterForm key={project.id} project={project} state={state} effectiveModel={effectiveModel} refresh={refresh} onOpenReferences={onOpenReferences} onOpenRollback={onOpenRollback} />}</div></aside>;
 }
 
 const QUICK_FRAMINGS = ['upper body', 'cowboy shot', 'full body', 'portrait', 'close-up', 'from above', 'pov'] as const;
 
-function PresetForm({ project, preset, state, effectiveSettings, refresh, onRequestGenerate, onOpenRollback, onEdit, onDeleted }: { project: Project; preset: Preset; state: StudioState; effectiveSettings: Settings; refresh: () => Promise<void>; onRequestGenerate: RequestGenerateFn; onOpenRollback: (tab: RollbackTab) => void; onEdit: (asset: Asset) => void; onDeleted: () => void }) {
-  const effectiveModel = effectiveSettings.model;
+function PresetForm({ project, preset, state, effectiveSettings, effectiveModel, refresh, onRequestGenerate, onOpenRollback, onEdit, onDeleted }: { project: Project; preset: Preset; state: StudioState; effectiveSettings: Settings; effectiveModel: Model; refresh: () => Promise<void>; onRequestGenerate: RequestGenerateFn; onOpenRollback: (tab: RollbackTab) => void; onEdit: (asset: Asset) => void; onDeleted: () => void }) {
   const pick = () => ({ label: preset.label, key: preset.key, prompt: preset.prompt, framing: preset.framing || '', background: preset.background || '', width: preset.width ?? null, height: preset.height ?? null, seed: preset.seed ?? null, naturalLanguage: preset.naturalLanguage || '', interpretation: preset.interpretation || '', negativePrompt: preset.negativePrompt, enabled: preset.enabled, detachCharacterDesign: Boolean(preset.detachCharacterDesign) });
   const [draft, setDraft] = useState(pick); const [dirty, setDirty] = useState(false); const task = useTask(refresh); const input = useRef<HTMLInputElement>(null);
   useEffect(() => { if (!dirty) setDraft(pick()); }, [preset.revision]);
@@ -96,8 +95,6 @@ function CharacterForm({ project, state, effectiveModel, refresh, onOpenReferenc
     </section>{project.importWarnings && project.importWarnings.length > 0 && <details className="metadata-details"><summary>가져오기 알림</summary><ul>{project.importWarnings.map((warning, i) => <li key={i}>{warning}</li>)}</ul></details>}
   </div>;
 }
-
-function PlusIcon() { return <ImagePlus size={18} />; }
 
 export function ReferenceEditor({ reference, project, model, asset, refresh }: { reference: Reference; project: Project; model: Model; asset?: Asset; refresh: () => Promise<void> }) {
   const [draft, setDraft] = useState(reference); const dirtyRef = useRef(false); const task = useTask(refresh);

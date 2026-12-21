@@ -462,6 +462,9 @@ function evalWhenCondition(header: string, vars: Record<string, string>): boolea
   return evalChain(rawParts);
 }
 
+const MAX_CBS_STEPS = 15_000;
+const MAX_CBS_OUTPUT = 512_000;
+
 /** Evaluate RisuAI CBS (Curly Braced Syntax) macros inside a prompt template block. */
 export function evaluateCbs(
   template: string,
@@ -471,6 +474,7 @@ export function evaluateCbs(
 ): string {
   const vars: Record<string, string> = sharedState ? sharedState.vars : createSafeVarStore(variables);
   const tempVars: Record<string, string> = sharedState ? sharedState.tempVars : createSafeVarStore();
+  let steps = 0;
 
   function evalInlineMacro(inner: string): string {
     const trimmed = inner.trim();
@@ -531,6 +535,10 @@ export function evaluateCbs(
     let out = '';
     let i = 0;
     while (i < input.length) {
+      if (++steps > MAX_CBS_STEPS || out.length >= MAX_CBS_OUTPUT) {
+        out += input.slice(i);
+        break;
+      }
       const open = input.indexOf('{{', i);
       if (open === -1) { out += input.slice(i); break; }
       out += input.slice(i, open);
@@ -570,7 +578,7 @@ export function evaluateCbs(
       out += evalInlineMacro(resolvedInner);
       i = afterTag;
     }
-    return out;
+    return out.length > MAX_CBS_OUTPUT ? out.slice(0, MAX_CBS_OUTPUT) : out;
   }
 
   function findBlockEnd(src: string, start: number, kind: 'if' | 'when'): { trueBranch: string; falseBranch: string; endPos: number } {
@@ -595,7 +603,7 @@ export function evaluateCbs(
         stack.push('if');
       } else if (/^#when(?:\s|::|$)/i.test(tag)) {
         stack.push('when');
-      } else if (/^\/if$/i.test(tag)) {
+      } else if (/^\/if(?:_pure)?$/i.test(tag)) {
         if (stack[stack.length - 1] === 'if') stack.pop();
       } else if (/^\/when$/i.test(tag)) {
         if (stack[stack.length - 1] === 'when') stack.pop();

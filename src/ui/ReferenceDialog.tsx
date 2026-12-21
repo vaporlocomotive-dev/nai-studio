@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, Check, ImagePlus, Images, Save, Trash2, Upload, X } from 'lucide-react';
-import type { Asset, Model, Project, Reference, StudioState } from '../shared/types';
+import type { Asset, Model, Project, Reference, Settings, StudioState } from '../shared/types';
 import { api } from './api';
 import { Button, Dialog, ErrorNotice, Field, IconButton, Toggle, useTask } from './components';
 
@@ -88,8 +88,8 @@ export function ReferenceItemControls({ draft, model, asset, onChange, onRemove 
       {isV5 ? <>
         <Field label={`강도 (0 ~ 5 · 현재 ${draft.strength})`} hint="기본 1이 중간점이에요. 화풍이나 의상이 약하면 1.5 ~ 3 이상으로 높여 보세요.">
           <div className="ref-slider-row">
-            <input type="range" min={0} max={5} step={0.05} value={Math.min(5, Math.max(0, draft.strength))} onChange={e => onChange({ ...draft, strength: Number(e.target.value) })} />
-            <input type="number" min={0} max={5} step={0.05} value={draft.strength} onChange={e => onChange({ ...draft, strength: Number(e.target.value) })} />
+            <input type="range" min={0} max={5} step={0.05} value={Math.min(5, Math.max(0, draft.strength))} onChange={e => onChange({ ...draft, strength: Math.min(5, Math.max(0, Number(e.target.value))) })} />
+            <input type="number" min={0} max={5} step={0.05} value={draft.strength} onChange={e => onChange({ ...draft, strength: Math.min(5, Math.max(0, Number(e.target.value))) })} />
           </div>
         </Field>
         {(draft.mode === 'character' || draft.mode === 'character&style') && (
@@ -103,10 +103,10 @@ export function ReferenceItemControls({ draft, model, asset, onChange, onRemove 
       </> : <>
         <div className="form-grid compact">
           <Field label="강도 (0 ~ 1)">
-            <input type="number" min={0} max={1} step={0.05} value={draft.strength} onChange={e => onChange({ ...draft, strength: Number(e.target.value) })} />
+            <input type="number" min={0} max={1} step={0.05} value={draft.strength} onChange={e => onChange({ ...draft, strength: Math.min(1, Math.max(0, Number(e.target.value))) })} />
           </Field>
           <Field label="충실도 (0 ~ 1)">
-            <input type="number" min={0} max={1} step={0.05} value={draft.fidelity} onChange={e => onChange({ ...draft, fidelity: Number(e.target.value) })} />
+            <input type="number" min={0} max={1} step={0.05} value={draft.fidelity} onChange={e => onChange({ ...draft, fidelity: Math.min(1, Math.max(0, Number(e.target.value))) })} />
           </Field>
         </div>
         {(draft.mode === 'outfit' || draft.strength > 1) && (
@@ -117,9 +117,10 @@ export function ReferenceItemControls({ draft, model, asset, onChange, onRemove 
   </div>;
 }
 
-export function ReferenceDialog({ project, state, refresh, onClose }: {
+export function ReferenceDialog({ project, state, effectiveSettings, refresh, onClose }: {
   project: Project;
   state: StudioState;
+  effectiveSettings?: Settings;
   refresh: () => Promise<void>;
   onClose: () => void;
 }) {
@@ -161,7 +162,7 @@ export function ReferenceDialog({ project, state, refresh, onClose }: {
   }, [sourceProject, assetMap]);
 
   const activeCount = drafts.filter(r => r.enabled).length;
-  const effectiveModel: Model = (project.stylePresetId ? state.styles.find(s => s.id === project.stylePresetId)?.generation?.model : undefined) ?? state.settings.model;
+  const effectiveModel: Model = effectiveSettings?.model ?? (project.stylePresetId ? state.styles.find(s => s.id === project.stylePresetId)?.generation?.model : undefined) ?? state.settings.model;
   const isV5 = effectiveModel.startsWith('v5');
   const modelLabel = effectiveModel.replace('v', 'V').replace('-', ' ');
 
@@ -178,8 +179,10 @@ export function ReferenceDialog({ project, state, refresh, onClose }: {
   function removeItem(index: number) {
     const next = drafts.filter((_, i) => i !== index);
     setDrafts(next);
+    setDirty(true);
     void task.run(async () => {
       await api(`/api/projects/${project.id}`, 'PATCH', { references: next });
+      await refresh();
       setDirty(false);
     });
   }
@@ -189,18 +192,36 @@ export function ReferenceDialog({ project, state, refresh, onClose }: {
     const list = Array.from(files);
     void task.run(async () => {
       let currentRefs = [...drafts];
-      for (const file of list) {
-        if (currentRefs.length >= 16) break;
-        const form = new FormData();
-        form.append('file', file);
-        form.append('kind', 'reference');
-        const created = await api<Asset>(`/api/projects/${project.id}/assets`, 'POST', form);
-        const enabled = currentRefs.filter(r => r.enabled).length < 8;
-        currentRefs = [...currentRefs, { assetId: created.id, enabled, strength: 1, fidelity: 1, mode: 'character' }];
+      const initialCount = currentRefs.length;
+      let skippedCount = 0;
+      let uploadError: unknown = null;
+      try {
+        for (const file of list) {
+          if (currentRefs.length >= 16) { skippedCount++; continue; }
+          const form = new FormData();
+          form.append('file', file);
+          form.append('kind', 'reference');
+          const created = await api<Asset>(`/api/projects/${project.id}/assets`, 'POST', form);
+          const enabled = currentRefs.filter(r => r.enabled).length < 8;
+          currentRefs = [...currentRefs, { assetId: created.id, enabled, strength: 1, fidelity: 1, mode: 'character' }];
+        }
+      } catch (err) {
+        uploadError = err;
+      } finally {
+        if (currentRefs.length > initialCount) {
+          try {
+            await api(`/api/projects/${project.id}`, 'PATCH', { references: currentRefs });
+            setDrafts(currentRefs);
+            setDirty(false);
+          } catch (patchErr) {
+            if (!uploadError) uploadError = patchErr;
+          }
+        }
       }
-      await api(`/api/projects/${project.id}`, 'PATCH', { references: currentRefs });
-      setDrafts(currentRefs);
-      setDirty(false);
+      if (uploadError) throw uploadError;
+      if (skippedCount > 0) {
+        task.setError(`참고 이미지는 최대 16장까지 등록할 수 있어 초과 파일 ${skippedCount}장은 제외했어요.`);
+      }
     });
   }
 
@@ -217,7 +238,7 @@ export function ReferenceDialog({ project, state, refresh, onClose }: {
     className="reference-dialog"
     title={`레퍼런스 관리 · ${project.name}`}
     subtitle={`현재 모델(${modelLabel}) · 활성 ${activeCount}/8장 · 참고 이미지 1장당 생성마다 5 Anlas 사용`}
-    onClose={() => { if (dirty) void task.run(async () => { await saveDrafts(); onClose(); }); else onClose(); }}
+    onClose={onClose}
     footer={<>
       <span className="muted">{dirty ? '저장하지 않은 변경사항이 있어요' : `총 ${drafts.length}장 등록됨`}</span>
       <Button onClick={onClose}>닫기</Button>

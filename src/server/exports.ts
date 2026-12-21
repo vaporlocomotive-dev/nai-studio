@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import AdmZip from 'adm-zip';
 import sharp from 'sharp';
 import type { Asset, ExportOptions, ExportResult, Preset, Project } from '../shared/types.js';
-import { resolveInsideDir } from './path-safety.js';
+import { UUID_PATTERN, resolveInsideDir } from './path-safety.js';
 
 export interface ExportItem { asset: Asset; project: Project; preset: Preset | null; filePath: string }
 
@@ -77,10 +77,33 @@ export async function createExport(items: ExportItem[], options: ExportOptions, 
       files.push({ name: item.name, size: buffer.length, assetId: item.asset.id });
     }
     await writeFile(path.join(root, 'assets.zip'), zip.toBuffer(), { flag: 'wx' });
+    void pruneOldExports(exportDir, 20).catch(() => {});
     return { id, files, totalBytes, downloadUrl: `/api/exports/${id}/download`, folderPath };
   } catch (error) {
     // Only the directory allocated by this invocation is removed; inputs are never touched.
     await rm(root, { recursive: true, force: true });
     throw error;
+  }
+}
+
+async function pruneOldExports(exportDir: string, keep = 20) {
+  const entries = await readdir(exportDir, { withFileTypes: true });
+  const candidates = entries.filter(e => e.isDirectory() && !e.isSymbolicLink() && UUID_PATTERN.test(e.name));
+  const dirs: Array<{ fullPath: string; mtimeMs: number }> = [];
+  for (const entry of candidates) {
+    let fullPath: string;
+    try {
+      fullPath = resolveInsideDir(exportDir, entry.name);
+    } catch {
+      continue;
+    }
+    const info = await lstat(fullPath).catch(() => null);
+    if (!info || info.isSymbolicLink() || !info.isDirectory()) continue;
+    dirs.push({ fullPath, mtimeMs: info.mtimeMs });
+  }
+  if (dirs.length <= keep) return;
+  dirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  for (const stale of dirs.slice(keep)) {
+    await rm(stale.fullPath, { recursive: true, force: true }).catch(() => {});
   }
 }

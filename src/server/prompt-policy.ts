@@ -15,7 +15,7 @@ function tagIssues(value: string, field: string, allowBackground = false): Promp
   const add = (message: string, severity: PromptIssue['severity'] = 'error') => issues.push({ field, severity, message });
   if (!value.trim()) return issues;
   try { validateAgentTags(value, { allowBackground }); } catch (error) { add((error as Error).message); }
-  if (/\([^()]+:\s*[-+]?\d+(?:\.\d+)?\)/.test(value)) add('Stable Diffusion의 (tag:1.2) 구문을 쓰지 마세요. 필요한 경우 NAI의 1.2::tag:: 구문을 사용하세요.');
+  if (/(?:^|[,|\n])\s*\(+[^(),:\n]+:\s*[-+]?\d+(?:\.\d+)?\)+\s*(?=$|[,|\n])/.test(value)) add('Stable Diffusion의 (tag:1.2) 구문을 쓰지 마세요. 필요한 경우 NAI의 1.2::tag:: 구문을 사용하세요.');
   const pairs: Record<string, string> = { '{': '}', '[': ']' }, stack: string[] = [];
   for (const ch of value) {
     if (pairs[ch]) stack.push(pairs[ch]!);

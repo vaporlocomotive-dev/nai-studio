@@ -28,9 +28,28 @@ const settingsBaseShape = {
   githubRepo: z.string().trim().max(200).optional()
 };
 export const settingsPatchSchema = z.object(settingsBaseShape).strict().partial();
-export const styleGenerationSchema = z.object(settingsBaseShape).omit({ stylePrompt: true, qualityPrompt: true, suffixPrompt: true, negativePrompt: true }).strict().partial();
+export const STYLE_GENERATION_KEYS = [
+  'model', 'framing', 'background', 'backgroundPrompt',
+  'width', 'height', 'steps', 'guidance', 'cfgRescale',
+  'sampler', 'seed', 'addQualityTags',
+] as const;
+export const styleGenerationSchema = z.object(settingsBaseShape).pick({
+  model: true,
+  framing: true,
+  background: true,
+  backgroundPrompt: true,
+  width: true,
+  height: true,
+  steps: true,
+  guidance: true,
+  cfgRescale: true,
+  sampler: true,
+  seed: true,
+  addQualityTags: true,
+}).strict().partial();
 export const settingsSchema = z.object({
   ...settingsBaseShape,
+  framing: z.enum(['full_body','cowboy_shot','upper_body']).default('upper_body'),
   allowAiStyleEdit: z.boolean().default(false),
   allowMcpAgentCall: z.boolean().default(false),
   cfgRescale: z.number().min(0).max(1).default(0),
@@ -48,7 +67,7 @@ export const batchSchema = z.object({ projectIds: z.array(makeName()).max(500).o
 export const uiBatchSchema = z.object({ projectIds: z.array(makeName()).max(500).optional(), presetIds: z.array(makeName()).max(10000).optional(), force: z.boolean().optional(), confirmReferenceAnlas: z.boolean().optional() }).strict();
 export const addReferencesFromAssetsSchema = z.object({ assetIds: z.array(makeName()).min(1).max(16), mode: z.enum(['character','style','character&style','outfit']).optional() }).strict();
 export const exportSchema = z.object({ projectIds: z.array(makeName()).optional(), presetIds: z.array(makeName()).optional(), presetKeys: z.array(makeName()).optional(), assetIds: z.array(makeName()).optional(), quality: z.number().int().min(1).max(100).optional(), maxSide: z.number().int().min(0).max(8192).optional(), folders: z.boolean().optional() }).strict();
-const forbidden = /(?:\b(?:artist|style|quality|aesthetic|masterpiece|photorealistic|watercolor|oil painting|rendering|illustration style)\b|화풍|그림체|퀄리티)/i;
+const forbidden = /(?:\b(?:quality|aesthetic|masterpiece|photorealistic|watercolor|oil painting|rendering|illustration style)\b|(?<!-)\bstyle\b(?!-)|(?<!\b(?:martial|makeup|escape|con)\s)\bartist\b|화풍|그림체|퀄리티)/i;
 const protectedBackground = /\b(?:(?:white|black|transparent|simple|colored|colourful|colorful) background|background removal)\b/i;
 export function validateAgentTags(value: string, options: { allowBackground?: boolean } = {}) {
   if (forbidden.test(value) || (!options.allowBackground && protectedBackground.test(value))) {
@@ -77,7 +96,7 @@ export const agentPlanSchema = z.object({
   projectId: makeName(), sourceRevision: z.number().int().positive(), sourceFingerprint: z.string().regex(/^[a-f0-9]{64}$/),
   targetModel: modelSchema, promptContextFingerprint: z.string().regex(/^[a-f0-9]{64}$/),
   exportName: makeName().optional(), negativeTags: makeText().optional(), design: characterDesignInputSchema.optional(),
-  presets: z.array(z.object({ key: makeEmotionKey(), label: makeName(), prompt: makeDesignText(), framing: makeText().optional(), background: makeText().optional(), width: makeDimension().optional(), height: makeDimension().optional(), naturalLanguage: makeText().optional(), negativePrompt: makeText().optional(), enabled: z.boolean().optional(), detachCharacterDesign: z.boolean().optional(), interpretation: makeDesignText() }).strict()).min(1).max(256),
+  presets: z.array(z.object({ key: makeEmotionKey(), label: makeName(), prompt: makeDesignText(), framing: makeText().optional(), background: makeText().optional(), width: makeDimension().nullable().optional(), height: makeDimension().nullable().optional(), naturalLanguage: makeText().optional(), negativePrompt: makeText().optional(), enabled: z.boolean().optional(), detachCharacterDesign: z.boolean().optional(), interpretation: makeDesignText() }).strict()).min(1).max(256),
 }).strict();
 export const setPresetSeedSchema = z.object({
   projectId: makeName(),

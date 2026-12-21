@@ -11,7 +11,7 @@ import express from 'express';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const buildDir = path.resolve(root, process.env.NAI_UI_BUILD_DIR ?? 'dist');
-const executable = process.env.NAI_UI_BROWSER ?? ['C:/Program Files/Google/Chrome/Application/chrome.exe', 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'].find(existsSync);
+const executable = process.env.NAI_UI_BROWSER ?? ['C:/Program Files/Google/Chrome/Application/chrome.exe', 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe', '/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome'].find(existsSync);
 if (!executable) throw new Error('Set NAI_UI_BROWSER to an installed Chromium browser.');
 const [{ createApp }, { Store }, { Studio }] = await Promise.all(['index', 'store', 'studio'].map(name => import(pathToFileURL(path.join(buildDir, 'server', `${name}.js`)).href)));
 const temp = await mkdtemp(path.join(os.tmpdir(), 'nai-risu-ui-'));
@@ -21,7 +21,7 @@ const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 function send(method, params = {}, session = sessionId) {
   const id = ++nextId;
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => { pending.delete(id); reject(new Error(`CDP timeout: ${method}`)); }, 10000);
+    const timer = setTimeout(() => { pending.delete(id); reject(new Error(`CDP timeout: ${method}`)); }, 25000);
     pending.set(id, { resolve, reject, timer });
     socket.send(JSON.stringify({ id, method, params, ...(session ? { sessionId: session } : {}) }));
   });
@@ -47,8 +47,8 @@ async function screenshot(name) {
   const result = await send('Page.captureScreenshot', { format: 'png' });
   await writeFile(path.join(root, 'docs', 'qa', name), Buffer.from(result.data, 'base64'));
 }
-const addressSelector = 'section[aria-labelledby="risu-integration-title"] input[readonly]';
-const risuSection = `document.querySelector('section[aria-labelledby="risu-integration-title"]')`;
+const addressSelector = 'section[aria-labelledby="tool-connection-title"] input[readonly]';
+const risuSection = `document.querySelector('section[aria-labelledby="tool-connection-title"]')`;
 try {
   store = new Store(path.join(temp, 'data'), Buffer.alloc(32, 91));
   studio = new Studio(store, { startWorker: false, generate: async () => { providerCalls++; throw new Error('No provider calls'); }, subscription: async () => { providerCalls++; throw new Error('No provider calls'); } });
@@ -66,7 +66,7 @@ try {
   browser = spawn(executable, ['--headless=new', `--user-data-dir=${profile}`, '--remote-debugging-port=0', '--no-first-run', '--no-default-browser-check', '--disable-background-networking', '--disable-extensions', '--disable-sync', 'about:blank'], { windowsHide: true, stdio: 'ignore' });
   await once(browser, 'spawn');
   let endpoint;
-  for (let i = 0; i < 80; i++) {
+  for (let i = 0; i < 200; i++) {
     try { const active = (await readFile(path.join(profile, 'DevToolsActivePort'), 'utf8')).trim().split(/\r?\n/); endpoint = `ws://127.0.0.1:${active[0]}${active[1]}`; break; } catch {}
     if (browser.exitCode !== null) throw new Error('Browser exited');
     await pause(100);
@@ -97,8 +97,10 @@ try {
       return originalFetch(url, options);
     };
   ` });
-  await send('Page.navigate', { url: base }); await until(`document.querySelector('.sidebar-nav')`);
-  await clickText('AI 연동', `document.querySelector('.sidebar')`);
+  await send('Page.navigate', { url: base }); await until(`document.querySelector('[aria-label="스튜디오 설정 열기"]')`);
+  await evaluate(`document.querySelector('[aria-label="스튜디오 설정 열기"]').click()`);
+  await until(`document.querySelector('dialog[open] [role="tablist"]')`);
+  await clickText('AI 연동', `document.querySelector('dialog[open] [role="tablist"]')`);
   await until(`document.querySelector(${JSON.stringify(addressSelector)})?.value`);
   assert.equal(await evaluate(`document.querySelector('dialog[open] [role="tab"][aria-selected="true"]').textContent.trim()`), 'AI 연동');
   assert.deepEqual(await evaluate('window.__risuRequests'), [{ method: 'POST', csrf: true }]);
@@ -108,12 +110,12 @@ try {
   assert.match(parsed.pathname, /^\/mcp\/[a-f0-9]{64}$/u);
   const init = await fetch(connectionUrl, { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'ui-check', version: '1' } } }) });
   assert.equal(init.status, 200); assert.equal((await init.json()).result.serverInfo.name, 'nai-studio');
-  checks.push('sidebar-opens-ai-integration', 'authenticated-url-uses-listening-port-and-initializes-mcp');
-  await clickText('RisuAI 연동 주소 복사'); await until('window.__copied.length === 1');
+  checks.push('settings-opens-ai-integration', 'authenticated-url-uses-listening-port-and-initializes-mcp');
+  await clickText('연결 주소 복사'); await until('window.__copied.length === 1');
   assert.equal(await evaluate('window.__copied[0]'), connectionUrl);
-  await until(`${risuSection}.querySelector('[role="status"]').textContent.includes('연동 주소를 복사했어요')`);
+  await until(`${risuSection}.querySelector('[role="status"]').textContent.includes('연결 주소를 복사했어요')`);
   checks.push('copy-exact-url-and-success-message');
-  await evaluate('window.__rejectClipboard = true'); await clickText('RisuAI 연동 주소 복사');
+  await evaluate('window.__rejectClipboard = true'); await clickText('연결 주소 복사');
   await until(`${risuSection}.querySelector('[role="status"]').textContent.includes('Ctrl+C')`);
   assert.deepEqual(await evaluate(`(() => { const e = document.querySelector(${JSON.stringify(addressSelector)}); return { focused: document.activeElement === e, start: e.selectionStart, end: e.selectionEnd, length: e.value.length }; })()`), { focused: true, start: 0, end: connectionUrl.length, length: connectionUrl.length });
   assert.equal(await evaluate('window.__copied.length'), 1); checks.push('denied-clipboard-selects-manual-copy');
@@ -124,15 +126,14 @@ try {
     await until(`window.__copied.at(-1) === ${JSON.stringify(value)}`);
   }
   checks.push('existing-codex-and-antigravity-config-copy-preserved');
-  await closeDialog(); await clickText('스튜디오 설정', `document.querySelector('.sidebar')`);
-  await until(`document.querySelector('dialog[open]')`); await clickText('AI 연동', `document.querySelector('dialog[open] [role="tablist"]')`);
-  await until(`document.querySelector(${JSON.stringify(addressSelector)})?.value`);
-  checks.push('settings-tab-opens-ai-integration');
-  await closeDialog(); await evaluate('window.__failRisuOnce = true'); await clickText('AI 연동', `document.querySelector('.sidebar')`);
+  await closeDialog(); await evaluate('window.__failRisuOnce = true');
+  await evaluate(`document.querySelector('[aria-label="스튜디오 설정 열기"]').click()`);
+  await until(`document.querySelector('dialog[open] [role="tablist"]')`);
+  await clickText('AI 연동', `document.querySelector('dialog[open] [role="tablist"]')`);
   await until(`${risuSection}?.querySelector('[role="alert"]')`);
   assert.equal(await evaluate(`!!document.querySelector(${JSON.stringify(addressSelector)})`), false);
   await until(`[...document.querySelectorAll('.section-heading h3')].some(e => e.textContent === 'Codex MCP 설정')`);
-  await clickText('RisuAI 연결 정보 다시 불러오기'); await until(`document.querySelector(${JSON.stringify(addressSelector)})?.value`);
+  await clickText('툴 연결 주소 다시 불러오기'); await until(`document.querySelector(${JSON.stringify(addressSelector)})?.value`);
   assert.equal(await evaluate(`document.querySelector(${JSON.stringify(addressSelector)}).value`), connectionUrl);
   assert.equal(await evaluate(`!!${risuSection}.querySelector('[role="alert"]')`), false);
   checks.push('connection-fetch-failure-retry-keeps-other-integrations-available');

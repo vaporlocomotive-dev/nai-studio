@@ -13,6 +13,9 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const executable = process.env.NAI_UI_BROWSER ?? [
   'C:/Program Files/Google/Chrome/Application/chrome.exe',
   'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+  '/usr/bin/chromium',
+  '/usr/bin/chromium-browser',
+  '/usr/bin/google-chrome',
 ].find(existsSync);
 if (!executable) throw new Error('Set NAI_UI_BROWSER to an installed Chromium browser executable.');
 const [{ createApp }, { Store }, { Studio }] = await Promise.all(['index','store','studio'].map(name => import(pathToFileURL(path.join(root,'dist','server',`${name}.js`)).href)));
@@ -24,7 +27,7 @@ const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 function send(method, params = {}, session = sessionId) {
   const id = ++nextId;
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => { pending.delete(id); reject(new Error(`CDP timeout: ${method}`)); }, 10000);
+    const timer = setTimeout(() => { pending.delete(id); reject(new Error(`CDP timeout: ${method}`)); }, 25000);
     pending.set(id, { resolve, reject, timer });
     socket.send(JSON.stringify({ id, method, params, ...(session ? { sessionId: session } : {}) }));
   });
@@ -59,7 +62,7 @@ try {
   browser=spawn(executable,['--headless=new',`--user-data-dir=${profile}`,'--remote-debugging-port=0','--no-first-run','--no-default-browser-check','--disable-background-networking','--disable-extensions','--disable-sync','--metrics-recording-only','about:blank'],{windowsHide:true,stdio:'ignore'});
   await once(browser,'spawn');
   let endpoint;
-  for(let i=0;i<80;i++) {
+  for(let i=0;i<200;i++) {
     try{const active=(await readFile(path.join(profile,'DevToolsActivePort'),'utf8')).trim().split(/\r?\n/);endpoint=`ws://127.0.0.1:${active[0]}${active[1]}`;break;}catch{}
     if(browser.exitCode!==null)throw new Error(`Isolated browser exited: ${browser.exitCode}`);
     await pause(100);
@@ -79,10 +82,10 @@ try {
   await send('Page.addScriptToEvaluateOnNewDocument',{source:"window.__copied = []; window.__rejectClipboard = false; Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async text => { if (window.__rejectClipboard) throw new Error('Clipboard blocked by UI test'); window.__copied.push(text); } } });"});
   await send('Page.navigate',{url});
   await until("document.querySelectorAll('[data-preset-id]').length === 16");
-  const copyButton="[...document.querySelectorAll('.selection-actions button')].find(b => b.textContent.includes('Codex에 요청'))";
-  assert.equal(await evaluate(`${copyButton}.disabled`),true,'no selected images means disabled');
+  assert.equal(await evaluate("!document.querySelector('.selection-actions')"),true,'selection actions hidden when nothing selected');
+  const copyButton="[...document.querySelectorAll('.selection-actions button')].find(b => b.textContent.includes('Codex 수정'))";
   for(const preset of project.presets.slice(0,2))await evaluate(`document.querySelector('[data-preset-id="${preset.id}"] input[type="checkbox"]').click()`);
-  await until(`${copyButton}.disabled === false`);
+  await until(`!!document.querySelector('.selection-actions') && ${copyButton}?.disabled === false`);
   await evaluate(`${copyButton}.click()`);await until('window.__copied.length === 1');
   const copied=await evaluate('window.__copied[0]');
   const targets=JSON.parse(copied.slice(copied.indexOf('[\n')));

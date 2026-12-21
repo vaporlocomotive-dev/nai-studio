@@ -1,8 +1,8 @@
 import express, { type Request, type Response, type NextFunction } from 'express';
 import multer from 'multer';
 import { randomBytes } from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync, mkdirSync, unlinkSync, statSync } from 'node:fs';
-import { lstat, open, realpath } from 'node:fs/promises';
+import { constants as fsConstants, createWriteStream, existsSync, readFileSync, writeFileSync, mkdirSync, unlinkSync, statSync } from 'node:fs';
+import { lstat, open, realpath, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z, ZodError } from 'zod';
@@ -14,13 +14,14 @@ import { buildDesignBrief, DEFAULT_GUIDE_MODULES } from './design-workflow.js';
 import { designStatus } from './design.js';
 import { lookupPromptTags, tagLookupSchema } from './tag-lookup.js';
 import { inspectPromptPlan } from './prompt-policy.js';
-import { getAssetForEdit, importEditedAsset } from './codex-repair.js';
+import { assertSafeLocalImportPath, getAssetForEdit, importEditedAsset, importEditedAssetSchema } from './codex-repair.js';
 import { createHttpMcp } from './http-mcp.js';
 import { checkGithubUpdate, applyGithubUpdate } from './updater.js';
 import { LlmAgentManager, createLlmProfileCreateSchema, createLlmProfilePatchSchema } from './llm-agent.js';
 import { parseRisuPresetFile, renderRisuPresetPrompt } from './risup.js';
 import { loadHexToken, redactSecrets, sameSecret } from './security.js';
-import { UUID_PATTERN, assertNoNullByte, assertRealFileInsideDir, resolveInsideDir } from './path-safety.js';
+import { UUID_PATTERN, assertNoNullByte, assertNoSymlinkInSubpathSync, assertRealFileInsideDir, isUncOrDevicePath, resolveInsideDir } from './path-safety.js';
+import { exportStudioBackup, MAX_BACKUP_ZIP_BYTES, restoreStudioBackup, cleanupOrphanedRestoreArtifacts } from './backup.js';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 export const HOST = process.env.NAI_STUDIO_HOST?.trim() || '127.0.0.1';
@@ -84,7 +85,7 @@ const MAX_IMPORT_BATCH_BYTES = 500 * 1024 * 1024;
 
 async function readSafeImportFile(filename: string, maxFileBytes: number, remainingBatchBytes: number): Promise<Buffer> {
   assertNoNullByte(filename);
-  if (!path.isAbsolute(filename) || /^(?:\\\\|\/\/)/.test(filename) || /^\\\\[.?]\\/.test(filename)) {
+  if (!path.isAbsolute(filename) || isUncOrDevicePath(filename) || (process.platform === 'win32' && !/^[A-Za-z]:[\\/]/.test(filename))) {
     throw new StudioError('파일 경로는 이 PC의 절대 경로여야 합니다.');
   }
   if (!ALLOWED_IMPORT_EXT_RE.test(filename)) {
@@ -99,10 +100,10 @@ async function readSafeImportFile(filename: string, maxFileBytes: number, remain
     }
     throw error;
   }
-  if (/^(?:\\\\|\/\/)/.test(real) || /^\\\\[.?]\\/.test(real) || !ALLOWED_IMPORT_EXT_RE.test(real)) {
+  if (isUncOrDevicePath(real) || (process.platform === 'win32' && !/^[A-Za-z]:[\\/]/.test(real)) || !ALLOWED_IMPORT_EXT_RE.test(real)) {
     throw new StudioError('지원하지 않는 가져오기 파일 대상입니다.');
   }
-  const handle = await open(real, 'r');
+  const handle = await open(real, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
   try {
     const info = await handle.stat();
     if (!info.isFile() || info.size > maxFileBytes) {
@@ -135,13 +136,14 @@ export function integrationInfo(port = PORT) {
 }
 
 export function createApp(studio: Studio, options: { port?: number; automationToken?: string; shutdown?: () => void; llmAgent?: LlmAgentManager } = {}) {
-  const app=express(),csrf=randomBytes(32).toString('hex');
+  const app=express(),csrf=randomBytes(32).toString('hex'),bootId=randomBytes(4).toString('hex');
+  const decodeMulterName=(raw:string)=>{try{const d=Buffer.from(raw,'latin1').toString('utf8');return d.includes('\ufffd')?raw:d;}catch{return raw;}};
   const automationToken=options.automationToken!==undefined
     ? options.automationToken.trim()
     : loadHexToken(studio.store.dataDir,'mcp-token','MCP 연결 인증 파일이 손상되었습니다.');
   if(!automationToken)throw new Error('자동화 인증 토큰이 비어 있습니다.');
   const llmAgent=options.llmAgent??new LlmAgentManager({selfPort:options.port});
-  const httpMcp=createHttpMcp(studio.store.dataDir,(tool,args)=>runAutomation(studio,tool,args,llmAgent));
+  const httpMcp=createHttpMcp(studio.store.dataDir,(tool,args)=>runAutomation(studio,tool,args,llmAgent,'http'));
   app.disable('x-powered-by');
   app.use((req,res,next)=>{
     const host=/^(127\.0\.0\.1|localhost|\[::1\])(?::([1-9][0-9]{0,4}))?$/i.exec(req.headers.host??'');
@@ -163,9 +165,9 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   app.use(express.json({limit:'12mb'}));
   app.get('/api/health',(_req,res)=>res.json({ok:true,name:'Nyoru Studio',version:PKG_VERSION}));
   app.get('/api/session',(_req,res)=>res.json({csrfToken:csrf}));
-  app.use('/api',(req,res,next)=>{if(['GET','HEAD','OPTIONS'].includes(req.method))return next();if(!sameSecret(req.get('x-studio-csrf')??'',csrf))return res.status(403).json({error:'화면 연결이 만료되었습니다. 새로고침해 주세요.'});next();});
+  app.use('/api',(req,res,next)=>{if(['GET','HEAD','OPTIONS'].includes(req.method))return next();if(!sameSecret(req.get('x-studio-csrf')??'',csrf)){res.setHeader('X-Studio-Csrf-Error','1');return res.status(403).json({error:'화면 연결이 만료되었습니다. 새로고침해 주세요.'});}next();});
   app.get('/api/state',(req,res)=>{
-    const ver=String(studio.store.stateVersion);
+    const ver=`${bootId}:${studio.store.stateVersion}`;
     res.setHeader('X-Studio-State-Version',ver);
     if(req.query.since!==undefined&&String(req.query.since)===ver)return res.status(204).end();
     res.type('application/json').send(studio.store.serializedState());
@@ -213,7 +215,15 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   app.post('/api/modules/:id/reset',(req,res)=>{const modId=String(req.params.id);const def=DEFAULT_GUIDE_MODULES.find(m=>m.id===modId);if(!def)throw new StudioError('기본값으로 복원할 수 있는 내장 모듈이 아닙니다.',400);const existing=studio.store.get<GuideModule>('modules',modId);const ts=new Date().toISOString();res.json(studio.store.put<GuideModule>('modules',{...def,createdAt:existing?.createdAt??ts,updatedAt:ts}));});
   app.delete('/api/modules/:id',(req,res)=>{const modId=String(req.params.id);const existing=studio.store.get<GuideModule>('modules',modId);if(!existing)throw new StudioError('모듈을 찾을 수 없습니다.',404);if(existing.builtin)throw new StudioError('내장 모듈은 삭제할 수 없습니다. 대신 비활성화하거나 내용을 수정해 주세요.',400);studio.store.remove('modules',modId);res.json({ok:true});});
   app.post('/api/accounts',(req,res)=>{const data=z.object({name,token:z.string().trim().min(8).max(4096)}).strict().parse(req.body);res.status(201).json(studio.store.addAccount(data.name,data.token));});
-  app.patch('/api/accounts/:id',(req,res)=>{const data=z.object({name:name.optional(),enabled:z.boolean().optional(),priority:z.number().int().min(0).max(999).optional()}).strict().parse(req.body);studio.store.updateAccount(String(req.params.id),data);res.json(studio.store.accounts().find(a=>a.id===req.params.id));});
+  app.patch('/api/accounts/:id',(req,res)=>{
+    const accountId=String(req.params.id);
+    const data=z.object({name:name.optional(),enabled:z.boolean().optional(),priority:z.number().int().min(0).max(999).optional()}).strict().parse(req.body);
+    studio.store.updateAccount(accountId,data);
+    if(data.enabled===false&&studio.store.meta('activeAccountId')===accountId){
+      studio.store.setMeta('activeAccountId',studio.store.accounts().find(a=>a.enabled&&a.id!==accountId)?.id??null);
+    }
+    res.json(studio.store.accounts().find(a=>a.id===accountId));
+  });
   app.delete('/api/accounts/:id',(req,res)=>{const accountId=String(req.params.id);if(studio.store.list<Job>('jobs').some(j=>j.status==='running'&&j.accountId===accountId))throw new StudioError('이 계정의 생성이 끝난 뒤 삭제해 주세요.');studio.store.remove('accounts',accountId);if(studio.store.meta('activeAccountId')===accountId)studio.store.setMeta('activeAccountId',studio.store.accounts().find(a=>a.enabled)?.id??null);res.json({ok:true});});
   app.post('/api/accounts/:id/check',async(req,res)=>res.json(await studio.checkAccount(String(req.params.id))));
   app.post('/api/accounts/:id/activate',(req,res)=>{const a=studio.store.accounts().find(a=>a.id===req.params.id);if(!a)throw new StudioError('계정을 찾을 수 없습니다.',404);studio.store.setMeta('activeAccountId',a.id);res.json(a);});
@@ -242,14 +252,14 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
     const folderId=folderIdSchema.parse(rawFolderId===undefined||rawFolderId===''||rawFolderId==='null'?null:rawFolderId);
     if(folderId)studio.folder(folderId);
     const all={projects:[] as Project[],styles:[] as StylePreset[],warnings:[] as string[]};
-    for(const file of (req.files as Express.Multer.File[]??[])){const origName=Buffer.from(file.originalname,'latin1').toString('utf8');try{const result=await studio.importFile(origName,file.buffer,folderId);all.projects.push(...result.projects);all.styles.push(...result.styles);all.warnings.push(...result.warnings);}catch(e){all.warnings.push(`${origName}: ${e instanceof Error?e.message:'불러오기 실패'}`);}}
+    for(const file of (req.files as Express.Multer.File[]??[])){const origName=decodeMulterName(file.originalname);try{const result=await studio.importFile(origName,file.buffer,folderId);all.projects.push(...result.projects);all.styles.push(...result.styles);all.warnings.push(...result.warnings);}catch(e){all.warnings.push(`${origName}: ${e instanceof Error?e.message:'불러오기 실패'}`);}}
     res.json(all);
   });
   app.use('/api/projects/:id/assets',(req,res,next)=>{if(req.method==='POST'&&Number(req.headers['content-length']??0)>34*1024*1024)return res.status(413).json({error:'파일 크기가 허용 제한(32MB)을 넘었습니다.'});next();});
   app.post('/api/projects/:id/assets',assetUpload.single('file'),async(req,res)=>{
     if(!req.file)throw new StudioError('이미지 파일을 선택하세요.');
     const kind=z.enum(['imported','reference','edited']).parse(req.body.kind??'imported');
-    const origName=Buffer.from(req.file.originalname,'latin1').toString('utf8');
+    const origName=decodeMulterName(req.file.originalname);
     res.status(201).json(await studio.saveAsset(String(req.params.id),req.body.presetId||null,req.file.buffer,kind,origName,kind!=='reference'));
   });
   // Browser-only RisuAI prompt preset (.risup/.risupreset/.json) & variable controller endpoints (isolated from MCP)
@@ -264,7 +274,7 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   app.post('/api/llm/risu-presets/import',presetUpload.single('file'),(req,res)=>{
     assertRisuPresetAllowed();
     if(!req.file)throw new StudioError('불러올 .risup / .risupreset / .json 파일을 선택하세요.');
-    const origName=Buffer.from(req.file.originalname,'latin1').toString('utf8');
+    const origName=decodeMulterName(req.file.originalname);
     const parsed=parseRisuPresetFile(origName,req.file.buffer);
     const saved=studio.store.putRisuPreset(parsed);
     const { blocks, ...summary } = saved;
@@ -314,6 +324,90 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
     }
     res.download(realZipPath,'NAI-Studio-assets.zip');
   });
+  // Browser-only full studio backup & restore endpoints (never exposed via MCP or /automation)
+  let restoreInProgress=false;
+  app.post('/api/backup/export',async(req,res)=>{
+    const spec=z.object({includeSecrets:z.boolean().optional(),includeHistoryAssets:z.boolean().optional(),theme:z.string().max(40).optional()}).strict().parse(req.body??{});
+    const stamp=new Date().toISOString().slice(0,10);
+    res.setHeader('Content-Type','application/zip');
+    res.setHeader('Cache-Control','no-store');
+    res.setHeader('Content-Disposition',`attachment; filename="nyoru-studio-backup-${stamp}.zip"`);
+    try{
+      await exportStudioBackup(studio,res,{...spec,appVersion:PKG_VERSION});
+      if(!res.writableEnded)res.end();
+    }catch(err){
+      if(res.headersSent){res.destroy();return;}
+      throw err;
+    }
+  });
+  app.post('/api/backup/restore',async(req,res)=>{
+    const contentType=(req.get('content-type')??'').split(';')[0]!.trim().toLowerCase();
+    if(contentType!=='application/zip'&&contentType!=='application/octet-stream'){
+      throw new StudioError('백업 복원은 application/zip 또는 application/octet-stream 형식만 지원합니다.',415);
+    }
+    if(req.readableEnded||req.aborted||req.readableAborted||(req.destroyed&&!req.complete)){
+      throw new StudioError('백업 파일 본문을 읽을 수 없습니다.',400);
+    }
+    const mode=z.enum(['merge','replace']).parse(req.get('x-restore-mode')??'merge');
+    const applySettings=(req.get('x-restore-settings')??'1')!=='0';
+    const restoreSecrets=(req.get('x-restore-secrets')??'1')!=='0';
+    const declaredLength=Number(req.headers['content-length']??0);
+    if(Number.isFinite(declaredLength)&&declaredLength>MAX_BACKUP_ZIP_BYTES){
+      return res.status(413).json({error:'백업 파일은 최대 4GB까지 복원할 수 있습니다.'});
+    }
+    const tempZip=resolveInsideDir(studio.store.importsDir,`restore-${randomBytes(16).toString('hex')}.zip`);
+    assertNoSymlinkInSubpathSync(studio.store.importsDir,tempZip);
+    if(restoreInProgress){
+      throw new StudioError('이미 다른 백업 복원이 진행 중입니다. 잠시 후 다시 시도해 주세요.',409);
+    }
+    restoreInProgress=true;
+    let total=0;
+    try{
+      await new Promise<void>((resolve,reject)=>{
+        let settled=false;
+        const ws=createWriteStream(tempZip,{flags:'wx'});
+        let streamClosed=ws.closed;
+        ws.once('close',()=>{streamClosed=true;});
+        const fail=(err:unknown)=>{
+          if(settled)return;
+          settled=true;
+          if(streamClosed||ws.destroyed){
+            reject(err);
+            return;
+          }
+          ws.once('close',()=>reject(err));
+          ws.destroy();
+        };
+        ws.on('error',fail);
+        req.on('error',fail);
+        req.on('aborted',()=>fail(new StudioError('백업 파일 전송이 중단되었습니다.',400)));
+        req.on('close',()=>{if(!req.complete)fail(new StudioError('백업 파일 전송이 중단되었습니다.',400));});
+        res.on('close',()=>{if(!req.complete)fail(new StudioError('백업 파일 전송이 중단되었습니다.',400));});
+        req.on('data',(chunk:Buffer)=>{
+          if(settled)return;
+          total+=chunk.length;
+          if(total>MAX_BACKUP_ZIP_BYTES){
+            req.pause();
+            fail(new StudioError('백업 파일은 최대 4GB까지 복원할 수 있습니다.',413));
+            return;
+          }
+          if(!ws.write(chunk))req.pause();
+        });
+        ws.on('drain',()=>{if(!settled)req.resume();});
+        req.on('end',()=>{
+          if(settled)return;
+          if(streamClosed){settled=true;resolve();return;}
+          ws.once('close',()=>{if(!settled){settled=true;resolve();}});
+          ws.end();
+        });
+      });
+      if(total===0)throw new StudioError('비어 있는 백업 파일입니다.');
+      res.json(await restoreStudioBackup(studio,tempZip,{mode,applySettings,restoreSecrets,llmAgent,selfPort:options.port}));
+    }finally{
+      restoreInProgress=false;
+      await unlink(tempZip).catch(()=>{});
+    }
+  });
   const assetContentTypes:Record<string,string>={'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp'};
   const assetFilePattern=/^\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(png|jpe?g|webp))$/i;
   app.use('/assets-store',async(req,res)=>{
@@ -358,18 +452,24 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   return app;
 }
 
-export async function runAutomation(studio:Studio,tool:string,args:unknown,llmAgent=new LlmAgentManager()) {
+export async function runAutomation(studio:Studio,tool:string,args:unknown,llmAgent=new LlmAgentManager(),transport:'stdio'|'http'='stdio') {
   switch(tool){
     case 'run_studio_agent':{
       if(!studio.store.settings.allowMcpAgentCall)throw new StudioError('현재 스튜디오 설정에서 외부 MCP의 내장 AI 에이전트 호출이 잠겨 있습니다. 사용자가 [설정 → 내장 AI API → 외부 AI(MCP)에서 내장 AI 에이전트 호출 허용] 체크박스를 켠 뒤에만 호출할 수 있습니다.',403);
       const spec=mcpRunAgentSchema.parse(args);
-      const started=llmAgent.startRun(studio,{mode:spec.mode,projectId:spec.projectId,projectIds:spec.projectIds,instruction:spec.instruction,allowQueueGeneration:false});
+      const started=llmAgent.startRun(studio,{mode:spec.mode,projectId:spec.projectId,projectIds:spec.projectIds,instruction:spec.instruction,allowQueueGeneration:false},{externalMcp:true});
       if(spec.wait===false)return {id:started.id,status:started.status,totalProjects:started.totalProjects};
       const done=await llmAgent.waitForRun(studio,started.id);
       return {id:done.id,status:done.status,totalProjects:done.totalProjects,completedProjects:done.completedProjects,failedProjects:done.failedProjects,usage:done.usage,reply:done.reply,error:done.error};
     }
-    case 'get_asset_for_edit':return getAssetForEdit(studio,args);
-    case 'import_edited_asset':return importEditedAsset(studio,args);
+    case 'get_asset_for_edit':return getAssetForEdit(studio,args,{allowSourcePath:transport!=='http'});
+    case 'import_edited_asset':{
+      if(transport==='http'){
+        const parsed=importEditedAssetSchema.parse(args);
+        if(parsed.imagePath!==undefined)throw new StudioError('원격 HTTP MCP 연결에서는 로컬 imagePath 대신 imageBase64를 사용해 주세요.',403);
+      }
+      return importEditedAsset(studio,args);
+    }
     case 'list_folders':z.object({}).strict().parse(args);return studio.listFolders();
     case 'create_folder':return studio.createFolder(args);
     case 'move_characters':return studio.moveProjects(args);
@@ -406,10 +506,18 @@ export async function runAutomation(studio:Studio,tool:string,args:unknown,llmAg
     case 'resume_generation':z.object({}).strict().parse(args);return studio.resume();
     case 'export_assets':return studio.export(exportSchema.parse(args));
     case 'import_character_files':{
+      if(transport==='http')throw new StudioError('원격 HTTP MCP 연결에서는 로컬 파일 경로 가져오기를 사용할 수 없어요. 웹 화면의 파일 가져오기를 사용해 주세요.',403);
       const input=importCharacterFilesSchema.parse(args),results=[];
       if(input.folderId)studio.folder(input.folderId);
       let remaining=MAX_IMPORT_BATCH_BYTES;
-      for(const filename of input.paths){const fileBytes=await readSafeImportFile(filename,MAX_IMPORT_FILE_BYTES,remaining);remaining-=fileBytes.length;results.push(await studio.importFile(path.basename(filename),fileBytes,input.folderId));}
+      for(const filename of input.paths){
+        assertNoNullByte(filename);
+        if(!ALLOWED_IMPORT_EXT_RE.test(filename))throw new StudioError('지원하지 않는 가져오기 형식입니다.');
+        const safePath=await assertSafeLocalImportPath(filename,studio);
+        const fileBytes=await readSafeImportFile(safePath,MAX_IMPORT_FILE_BYTES,remaining);
+        remaining-=fileBytes.length;
+        results.push(await studio.importFile(path.basename(safePath),fileBytes,input.folderId));
+      }
       return results;
     }
     default:throw new StudioError('지원하지 않는 AI 도구입니다. 사용자 전용 설정 변경은 허용되지 않습니다.',403);
@@ -429,12 +537,13 @@ function acquireServerLock(dir:string){
   writeFileSync(file,value,{flag:'wx'});
   return ()=>{try{if(readFileSync(file,'utf8')===value)unlinkSync(file);}catch{}};
 }
-export function startServer(){
+export async function startServer(){
   const bindHost=resolveBindHost();
   if(!isLoopbackBindHost(bindHost))console.warn(`[security] 비로컬 주소(${bindHost})로 서버를 바인딩합니다. 신뢰할 수 없는 네트워크에 직접 노출하지 마세요.`);
   const release=acquireServerLock(DATA_DIR);let store:Store;
   try{store=new Store(DATA_DIR);}catch(error){release();throw error;}
   const studio=new Studio(store);let closing=false;
+  await cleanupOrphanedRestoreArtifacts(DATA_DIR,store.importsDir).catch(()=>{});
   const shutdown=(exitCode=0)=>{if(closing)return;closing=true;server.close(()=>{});void studio.close().then(()=>{store.close();release();process.exit(exitCode);});};
   let app:ReturnType<typeof createApp>;
   try{app=createApp(studio,{port:PORT,shutdown:()=>shutdown()});}catch(error){void studio.close();store.close();release();throw error;}
@@ -444,4 +553,4 @@ export function startServer(){
   process.once('exit',release);process.on('SIGINT',()=>shutdown());process.on('SIGTERM',()=>shutdown());
   return {server,studio,store};
 }
-if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){try{startServer();}catch(error){console.error(error instanceof Error?error.message:'서버 시작 실패');process.exitCode=1;}}
+if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){void startServer().catch(error=>{console.error(error instanceof Error?error.message:'서버 시작 실패');process.exitCode=1;});}
