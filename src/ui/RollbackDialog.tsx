@@ -69,6 +69,11 @@ export function RollbackDialog({ state, project, preset, folderId, folderName, i
     return () => { cancelled = true; };
   }, [project?.id, folderRouteKey]);
 
+  useEffect(() => {
+    if (tab === 'preset' && (!project || !preset)) setTab(project ? 'character' : 'folder');
+    else if (tab === 'character' && !project) setTab('folder');
+  }, [tab, project, preset]);
+
   const styleNameOf = (id?: string | null) => id ? (state.styles.find(s => s.id === id)?.name ?? '삭제된 화풍') : '스튜디오 기본 화풍';
 
   return <Dialog

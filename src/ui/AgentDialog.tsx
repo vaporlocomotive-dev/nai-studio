@@ -67,9 +67,11 @@ export function AgentDialog({
   const [activeRun, setActiveRun] = useState<LlmRunState | null>(null);
   const [recentRuns, setRecentRuns] = useState<LlmRunState[]>([]);
   const task = useTask();
-  const prevStatusRef = useRef<string | null>(null);
+  const recentRunsRef = useRef<LlmRunState[]>([]);
   const chatScrollRef = useRef<HTMLDivElement>(null);
   const syncingRef = useRef(false);
+
+  useEffect(() => { recentRunsRef.current = recentRuns; }, [recentRuns]);
 
   const enabledModules = useMemo(() => (state.modules ?? []).filter(m => m.enabled), [state.modules]);
 
@@ -112,7 +114,6 @@ export function AgentDialog({
         if (ongoing) {
           setActiveRun(ongoing);
           setMode(ongoing.mode === 'folder' ? 'folder' : 'chat');
-          prevStatusRef.current = ongoing.status;
         }
       } catch (error) {
         if (!cancelled) task.setError(errorMessage(error));
@@ -131,18 +132,24 @@ export function AgentDialog({
     });
   }, [folderProjects]);
 
+  const runningRun = recentRuns.find(r => r.status === 'running') ?? (activeRun?.status === 'running' ? activeRun : null);
+  const isRunning = Boolean(runningRun);
+  const remainingCount = activeRun ? Math.max(0, activeRun.totalProjects - activeRun.completedProjects) : 0;
+
   useEffect(() => {
-    if (!activeRun || activeRun.status !== 'running') return;
+    if (!runningRun) return;
     let disposed = false;
+    let wasRunning = true;
+    const targetId = runningRun.id;
     const syncRun = () => {
       if (syncingRef.current) return;
       syncingRef.current = true;
-      void api<LlmRunState>(`/api/llm/runs/${activeRun.id}`).then(next => {
+      void api<LlmRunState>(`/api/llm/runs/${targetId}`).then(next => {
         if (disposed) return;
-        setActiveRun(next);
+        setActiveRun(cur => cur?.id === next.id ? next : cur);
         setRecentRuns(prev => [next, ...prev.filter(r => r.id !== next.id)].slice(0, 15));
-        if (prevStatusRef.current === 'running' && next.status !== 'running') {
-          prevStatusRef.current = next.status;
+        if (wasRunning && next.status !== 'running') {
+          wasRunning = false;
           void refresh();
         }
       }).catch(() => {}).finally(() => { syncingRef.current = false; });
@@ -159,16 +166,13 @@ export function AgentDialog({
       window.removeEventListener('focus', syncRun);
       document.removeEventListener('visibilitychange', onWake);
     };
-  }, [activeRun?.id, activeRun?.status, refresh]);
+  }, [runningRun?.id, runningRun?.status, refresh]);
 
   useEffect(() => {
     if (chatScrollRef.current) {
       chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
     }
   }, [activeRun?.messages?.length, activeRun?.steps.length]);
-
-  const isRunning = activeRun?.status === 'running';
-  const remainingCount = activeRun ? Math.max(0, activeRun.totalProjects - activeRun.completedProjects) : 0;
 
   const sendChat = async () => {
     const text = chatInput.trim();
@@ -195,7 +199,6 @@ export function AgentDialog({
         });
       }
       setChatInput('');
-      prevStatusRef.current = next.status;
       setActiveRun(next);
       setRecentRuns(prev => [next, ...prev.filter(r => r.id !== next.id)].slice(0, 15));
     });
@@ -215,7 +218,6 @@ export function AgentDialog({
         temperature,
         reasoningEffort,
       });
-      prevStatusRef.current = started.status;
       setActiveRun(started);
       setRecentRuns(prev => [started, ...prev.filter(r => r.id !== started.id)].slice(0, 15));
     });
@@ -225,18 +227,18 @@ export function AgentDialog({
     if (!activeRun) return;
     await task.run(async () => {
       const resumed = await api<LlmRunState>(`/api/llm/runs/${activeRun.id}/resume`, 'POST', {});
-      prevStatusRef.current = resumed.status;
       setActiveRun(resumed);
       setRecentRuns(prev => [resumed, ...prev.filter(r => r.id !== resumed.id)].slice(0, 15));
     });
   };
 
   const cancelRun = async () => {
-    if (!activeRun) return;
+    const target = runningRun ?? activeRun;
+    if (!target) return;
     await task.run(async () => {
-      const cancelled = await api<LlmRunState>(`/api/llm/runs/${activeRun.id}/cancel`, 'POST', {});
-      prevStatusRef.current = cancelled.status;
-      setActiveRun(cancelled);
+      const cancelled = await api<LlmRunState>(`/api/llm/runs/${target.id}/cancel`, 'POST', {});
+      setActiveRun(cur => cur?.id === cancelled.id ? cancelled : cur);
+      setRecentRuns(prev => [cancelled, ...prev.filter(r => r.id !== cancelled.id)].slice(0, 15));
       await refresh();
     });
   };
@@ -244,26 +246,32 @@ export function AgentDialog({
   const deleteRun = async (runId: string) => {
     await task.run(async () => {
       await api(`/api/llm/runs/${runId}`, 'DELETE');
-      setRecentRuns(prev => {
-        const nextList = prev.filter(r => r.id !== runId);
-        if (activeRun?.id === runId) {
-          setActiveRun(nextList[0] ?? null);
+      const nextList = recentRunsRef.current.filter(r => r.id !== runId);
+      recentRunsRef.current = nextList;
+      setRecentRuns(prev => prev.filter(r => r.id !== runId));
+      if (activeRun?.id === runId) {
+        const fallback = nextList[0] ?? null;
+        setActiveRun(cur => cur?.id === runId ? fallback : cur);
+        if (fallback) {
+          setMode(fallback.mode === 'folder' && folderProjects.length > 0 ? 'folder' : 'chat');
         }
-        return nextList;
-      });
+      }
     });
   };
 
   const clearFinishedRuns = async () => {
     await task.run(async () => {
       await api('/api/llm/runs', 'DELETE');
-      setRecentRuns(prev => {
-        const runningOnly = prev.filter(r => r.status === 'running');
-        if (activeRun && activeRun.status !== 'running') {
-          setActiveRun(runningOnly[0] ?? null);
+      const runningOnly = recentRunsRef.current.filter(r => r.status === 'running');
+      recentRunsRef.current = runningOnly;
+      setRecentRuns(prev => prev.filter(r => r.status === 'running'));
+      if (activeRun && activeRun.status !== 'running') {
+        const fallback = runningOnly[0] ?? null;
+        setActiveRun(cur => cur && cur.status !== 'running' ? fallback : cur);
+        if (fallback) {
+          setMode(fallback.mode === 'folder' && folderProjects.length > 0 ? 'folder' : 'chat');
         }
-        return runningOnly;
-      });
+      }
     });
   };
 
@@ -276,7 +284,7 @@ export function AgentDialog({
 
   const saveTopPrompt = async () => {
     await task.run(async () => {
-      await api('/api/settings', 'POST', { ...state.settings, agentSystemPrompt: topPromptDraft });
+      await api('/api/settings', 'POST', { agentSystemPrompt: topPromptDraft });
       await refresh();
       setTopPromptSaved(true);
     });
@@ -362,7 +370,7 @@ export function AgentDialog({
                     className="agent-session-card-btn"
                     onClick={() => {
                       setActiveRun(run);
-                      setMode(run.mode === 'folder' ? 'folder' : 'chat');
+                      setMode(run.mode === 'folder' && folderProjects.length > 0 ? 'folder' : 'chat');
                     }}
                   >
                     <span className="agent-session-card-title">
@@ -430,6 +438,18 @@ export function AgentDialog({
             <span><ShieldCheck size={13} />MCP {state.settings.allowMcpAgentCall ? '허용' : '격리'}</span>
             <span><Sparkles size={13} />모듈 {enabledModules.length}</span>
             <span>{folderName}{project ? ` · ${project.name}` : ''}</span>
+            {runningRun && activeRun?.id !== runningRun.id && (
+              <button
+                type="button"
+                className="agent-top-prompt-toggle active"
+                onClick={() => {
+                  setActiveRun(runningRun);
+                  setMode(runningRun.mode === 'folder' && folderProjects.length > 0 ? 'folder' : 'chat');
+                }}
+              >
+                <LoaderCircle size={12} className="spin" />진행 중인 실행 보기
+              </button>
+            )}
             <div className="agent-strip-toggles">
               <button type="button" className={`agent-top-prompt-toggle ${tuningOpen ? 'active' : ''}`} onClick={() => setTuningOpen(v => !v)}>
                 세부 설정 ({tierLabel} · {effortLabel} · {tempLabel})

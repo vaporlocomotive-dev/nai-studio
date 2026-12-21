@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  pick-runner:
+    name: Select Runner
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+    steps:
+      - name: Pick main-pc isolated runner on trusted events (fallback to ubuntu-latest)
+        id: pick
+        env:
+          GH_TOKEN: ${{ secrets.RUNNER_CHECK_TOKEN }}
+          ORG_NAME: ${{ github.repository_owner }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
+        run: |
+          TRUSTED=0
+          if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$GITHUB_REF" = "refs/heads/main" ]; then
+            TRUSTED=1
+          elif [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            TRUSTED=1
+          elif [ "$GITHUB_EVENT_NAME" = "pull_request" ] && [ -n "$HEAD_REPO" ] && [ "$HEAD_REPO" = "$BASE_REPO" ]; then
+            TRUSTED=1
+          fi
+          if [ "$TRUSTED" != "1" ]; then
+            echo "Untrusted or fork event; using ubuntu-latest"
+            echo 'runner="ubuntu-latest"' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "$GH_TOKEN" ]; then
+            echo "RUNNER_CHECK_TOKEN not set; falling back to ubuntu-latest"
+            echo 'runner="ubuntu-latest"' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if response=$(curl -fsSL --connect-timeout 5 --max-time 15 \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/orgs/${ORG_NAME}/actions/runners?per_page=100"); then
+            online=$(printf '%s' "$response" \
+              | jq '[.runners[] | select(.status == "online" and ((.labels | map(.name)) as $l | ($l | index("main-pc")) and ($l | index("isolated"))))] | length' 2>/dev/null || echo 0)
+          else
+            echo "::warning::Failed to query runners for org ${ORG_NAME}; falling back to ubuntu-latest"
+            online=0
+          fi
+          echo "main-pc isolated online runners: ${online:-0}"
+          if [ "${online:-0}" -gt 0 ]; then
+            echo 'runner=["self-hosted","main-pc","isolated"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'runner="ubuntu-latest"' >> "$GITHUB_OUTPUT"
+          fi
+
+  verify:
+    name: Build, Test, MCP & Audit
+    needs: pick-runner
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.runner) }}
+    permissions:
+      contents: read
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm test
+      - run: npm run check:mcp
+      - name: Check UI QA script syntax
+        run: |
+          node --check scripts/check-codex-request-ui.mjs
+          node --check scripts/check-folders-ui.mjs
+          node --check scripts/check-risu-integration-ui.mjs
+      - run: npm audit --omit=dev

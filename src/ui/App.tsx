@@ -44,19 +44,25 @@ export function App() {
   const [search, setSearch] = useState(''); const [filter, setFilter] = useState<'all' | 'ready' | 'empty' | 'new'>('all');
   const [sidebarOpen, setSidebarOpen] = useState(false); const [inspectorOpen, setInspectorOpen] = useState(() => window.matchMedia('(min-width: 80rem)').matches);
   const stateVersionRef = useRef('');
+  const refreshSeqRef = useRef(0);
   const refresh = useCallback(async () => {
+    const seq = ++refreshSeqRef.current;
     const verParam = stateVersionRef.current ? `?since=${encodeURIComponent(stateVersionRef.current)}` : '';
     const response = await fetch(`/api/state${verParam}`);
     if (!response.ok) throw new Error(`요청을 완료하지 못했어요. (${response.status})`);
     if (response.status !== 204) {
-      stateVersionRef.current = response.headers.get('x-studio-state-version') || '';
-      setState(await response.json() as StudioState);
+      const ver = response.headers.get('x-studio-state-version') || '';
+      const next = await response.json() as StudioState;
+      if (seq < refreshSeqRef.current) return;
+      stateVersionRef.current = ver;
+      setState(next);
     }
-    setConnectionError(null);
+    if (seq === refreshSeqRef.current) setConnectionError(null);
   }, []);
   useEffect(() => {
     let disposed = false; let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
+      const seq = ++refreshSeqRef.current;
       try {
         const url = stateVersionRef.current ? `/api/state?since=${encodeURIComponent(stateVersionRef.current)}` : '/api/state';
         const response = await fetch(url);
@@ -64,11 +70,11 @@ export function App() {
         if (response.status !== 204) {
           const ver = response.headers.get('x-studio-state-version') || '';
           const next = await response.json() as StudioState;
-          if (!disposed) { stateVersionRef.current = ver; setState(next); setConnectionError(null); }
-        } else if (!disposed) {
+          if (!disposed && seq === refreshSeqRef.current) { stateVersionRef.current = ver; setState(next); setConnectionError(null); }
+        } else if (!disposed && seq === refreshSeqRef.current) {
           setConnectionError(null);
         }
-      } catch (error) { if (!disposed) setConnectionError(errorMessage(error)); }
+      } catch (error) { if (!disposed && seq === refreshSeqRef.current) setConnectionError(errorMessage(error)); }
       finally { if (!disposed) timer = setTimeout(poll, 2000); }
     };
     void poll(); return () => { disposed = true; clearTimeout(timer); };
@@ -231,7 +237,7 @@ export function App() {
       <div className="workspace-scroll"><ErrorNotice message={connectionError} /><ErrorNotice message={task.error} onDismiss={() => task.setError(null)} />
         {updateDone ? <div className="update-banner" role="status">
           <Sparkles size={16} />
-          <span><strong>v{updateDone}</strong> 파일 업데이트가 완료되었어요! 내 캐릭터·이미지 데이터는 그대로 보존됩니다. 서버를 재시작(`Stop-Nyoru-Studio.cmd` → `Nyoru-Studio.cmd`)하면 완전 적용돼요.</span>
+          <span><strong>v{updateDone}</strong> 파일 업데이트가 완료되었어요! 내 캐릭터·이미지 데이터는 그대로 보존됩니다. 서버 또는 컨테이너를 재시작(Windows: Stop-Nyoru-Studio.cmd → Nyoru-Studio.cmd)하면 완전 적용돼요.</span>
         </div> : updateAlert?.updateAvailable && !updateDismissed && <div className="update-banner" role="status">
           <Sparkles size={16} />
           <span>새 업데이트 <strong>v{updateAlert.latestVersion}</strong>이 출시되었어요! (현재 v{updateAlert.currentVersion})</span>
@@ -281,7 +287,7 @@ export function App() {
       </footer>
       {runningJob && <button className="queue-dock" onClick={() => setModal('queue')}><span className="queue-dock-icon">{state.paused ? <Pause size={17} /> : <LoaderCircle size={17} className="spin" />}</span><span className="grow"><strong>{state.paused ? '생성을 잠시 멈췄어요' : `${runningJob.projectName} · ${runningJob.presetLabel}`}</strong><small>{state.paused ? '대기열에서 이어서 생성할 수 있어요.' : `${jobLabels[runningJob.status]} · 남은 작업 ${activeJobs.length}개`}</small></span><span>대기열 보기</span><ChevronRight size={16} /></button>}
     </main>
-    {project && inspectorOpen && <><button className="inspector-backdrop" aria-label="편집 패널 닫기" onClick={() => setInspectorOpen(false)} /><Inspector key={`${project.id}:${rollbackSeq}`} designFocus={designFocus} project={project} preset={preset} state={state} effectiveSettings={effectiveSettings} refresh={refresh} onRequestGenerate={requestGenerate} onOpenReferences={() => setModal('references')} onOpenRollback={openRollback} onEdit={asset => setEditingAsset(asset)} onPresetDeleted={() => setSelectedPresetId('')} onClose={() => setInspectorOpen(false)} /></>}
+    {project && inspectorOpen && <><button className="inspector-backdrop" aria-label="편집 패널 바깥 클릭으로 닫기" onClick={() => setInspectorOpen(false)} /><Inspector key={`${project.id}:${rollbackSeq}`} designFocus={designFocus} project={project} preset={preset} state={state} effectiveSettings={effectiveSettings} refresh={refresh} onRequestGenerate={requestGenerate} onOpenReferences={() => setModal('references')} onOpenRollback={openRollback} onEdit={asset => setEditingAsset(asset)} onPresetDeleted={() => setSelectedPresetId('')} onClose={() => setInspectorOpen(false)} /></>}
     {modal === 'new-project' && <NewProjectDialog folders={state.folders ?? []} defaultFolderId={selectedFolderId ?? null} onClose={() => setModal(null)} refresh={refresh} onCreated={created => { chooseProject(created.id, created.folderId ?? null); setModal(null); }} />}
     {modal === 'import' && <ImportDialog folders={state.folders ?? []} defaultFolderId={selectedFolderId ?? null} onClose={() => setModal(null)} refresh={refresh} onImported={(id, folderId) => { if (id) chooseProject(id, folderId); }} />}
     {modal === 'export' && <ExportDialog state={state} project={project} folderId={selectedFolderId ?? null} folderProjectIds={folderProjects.map(item => item.id)} folderName={folderName} initialFolder={exportFolder} selectedAssetIds={[...selectedAssets]} onOpenBackup={() => setModal('backup')} onClose={() => setModal(null)} />}

@@ -11,7 +11,7 @@ import express from 'express';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const buildDir = path.resolve(root, process.env.NAI_UI_BUILD_DIR ?? 'dist');
-const executable = process.env.NAI_UI_BROWSER ?? ['C:/Program Files/Google/Chrome/Application/chrome.exe', 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'].find(existsSync);
+const executable = process.env.NAI_UI_BROWSER ?? ['C:/Program Files/Google/Chrome/Application/chrome.exe', 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe', '/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome'].find(existsSync);
 if (!executable) throw new Error('Set NAI_UI_BROWSER to an installed Chromium browser.');
 const [{ createApp }, { Store }, { Studio }] = await Promise.all(['index', 'store', 'studio'].map(name => import(pathToFileURL(path.join(buildDir, 'server', `${name}.js`)).href)));
 const temp = await mkdtemp(path.join(os.tmpdir(), 'nai-risu-ui-'));
@@ -21,7 +21,7 @@ const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 function send(method, params = {}, session = sessionId) {
   const id = ++nextId;
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => { pending.delete(id); reject(new Error(`CDP timeout: ${method}`)); }, 10000);
+    const timer = setTimeout(() => { pending.delete(id); reject(new Error(`CDP timeout: ${method}`)); }, 25000);
     pending.set(id, { resolve, reject, timer });
     socket.send(JSON.stringify({ id, method, params, ...(session ? { sessionId: session } : {}) }));
   });
@@ -66,7 +66,7 @@ try {
   browser = spawn(executable, ['--headless=new', `--user-data-dir=${profile}`, '--remote-debugging-port=0', '--no-first-run', '--no-default-browser-check', '--disable-background-networking', '--disable-extensions', '--disable-sync', 'about:blank'], { windowsHide: true, stdio: 'ignore' });
   await once(browser, 'spawn');
   let endpoint;
-  for (let i = 0; i < 80; i++) {
+  for (let i = 0; i < 200; i++) {
     try { const active = (await readFile(path.join(profile, 'DevToolsActivePort'), 'utf8')).trim().split(/\r?\n/); endpoint = `ws://127.0.0.1:${active[0]}${active[1]}`; break; } catch {}
     if (browser.exitCode !== null) throw new Error('Browser exited');
     await pause(100);

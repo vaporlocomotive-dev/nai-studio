@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Archive, BookOpen, Bot, Cable, Check, Copy, KeyRound, LockKeyhole, Palette, Plus, RefreshCw, ShieldCheck, SlidersHorizontal, Sparkles, Trash2 } from 'lucide-react';
 import type { Account, Settings, StudioState, UpdateCheckResult } from '../shared/types';
-import { api } from './api';
+import { api, errorMessage } from './api';
 import { BackupPanel } from './BackupPanel';
 import { Button, CopyButton, Dialog, EmptyState, ErrorNotice, Field, IconButton, Toggle, useTask } from './components';
 import { LlmSettingsPanel } from './LlmSettingsPanel';
@@ -20,14 +20,16 @@ export function SettingsDialog({ state, theme, onSelectTheme, onClose, refresh, 
   const [askRefAnlas, setAskRefAnlas] = useState(() => !isSkipReferenceAnlasConfirm());
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [backupBusy, setBackupBusy] = useState(false);
   const task = useTask(refresh);
+  const safeClose = () => { if (!backupBusy) onClose(); };
   const change = <K extends keyof Settings>(key: K, value: Settings[K]) => { setSaved(false); setDraft(current => ({ ...current, [key]: value })); };
   const mergedDraft = () => ({ ...draft, allowMcpAgentCall: state.settings.allowMcpAgentCall, agentSystemPrompt: state.settings.agentSystemPrompt });
   const number = (key: keyof Settings, label: string, min: number, max?: number, step = 1, hint?: string) => <Field label={label} hint={hint}><input type="number" min={min} max={max} step={step} value={draft[key] as number} onChange={event => change(key, Number(event.target.value) as never)} /></Field>;
-  return <Dialog className="settings-dialog" title="스튜디오 설정" onClose={onClose} footer={tab === 'prompts' || tab === 'generation' ? <><span className="save-indicator">{saved && <><Check size={15} /> 저장됨</>}</span><Button onClick={onClose}>닫기</Button><Button variant="primary" busy={task.busy} onClick={() => void task.run(async () => { await api('/api/settings', 'POST', mergedDraft()); setSaved(true); })}>설정 저장</Button></> : tab === 'theme' || tab === 'backup' ? <Button variant="primary" onClick={onClose}>닫기</Button> : undefined}>
+  return <Dialog className="settings-dialog" title="스튜디오 설정" onClose={safeClose} footer={tab === 'prompts' || tab === 'generation' ? <><span className="save-indicator">{saved && <><Check size={15} /> 저장됨</>}</span><Button onClick={safeClose}>닫기</Button><Button variant="primary" busy={task.busy} onClick={() => void task.run(async () => { await api('/api/settings', 'POST', mergedDraft()); setSaved(true); })}>설정 저장</Button></> : tab === 'theme' || tab === 'backup' ? <Button variant="primary" disabled={backupBusy} onClick={safeClose}>닫기</Button> : undefined}>
     <div className="settings-tabs" role="tablist" aria-label="설정 분류">{([
       ['prompts', '화풍·퀄리티', LockKeyhole], ['generation', '생성 설정', SlidersHorizontal], ['theme', '테마', Palette], ['modules', '모듈·가이드북', BookOpen], ['llm', '내장 AI API', Bot], ['accounts', 'NAI 계정', KeyRound], ['integration', 'AI 연동', Cable], ['backup', '백업·복원', Archive],
-    ] as const).map(([key, label, Icon]) => <button key={key} role="tab" aria-selected={tab === key} className={tab === key ? 'active' : ''} onClick={() => setTab(key)}><Icon size={16} />{label}</button>)}</div>
+    ] as const).map(([key, label, Icon]) => <button key={key} role="tab" aria-selected={tab === key} disabled={backupBusy && key !== 'backup'} className={tab === key ? 'active' : ''} onClick={() => setTab(key)}><Icon size={16} />{label}</button>)}</div>
     <ErrorNotice message={task.error} onDismiss={() => task.setError(null)} />
     {tab === 'prompts' && <div className="settings-content">
       <div className={`ai-style-permission-box ${draft.allowAiStyleEdit ? 'unlocked' : ''}`}>
@@ -64,7 +66,7 @@ export function SettingsDialog({ state, theme, onSelectTheme, onClose, refresh, 
           <Field label="GitHub 저장소" hint="예: owner/nai-studio 또는 GitHub 주소. 새 Release가 올라오면 상단에 알림을 띄워요.">
             <input value={draft.githubRepo ?? ''} onChange={event => change('githubRepo', event.target.value)} placeholder="예: owner/nai-studio" spellCheck={false} />
           </Field>
-          <Button busy={checkingUpdate} onClick={() => void (async () => { setCheckingUpdate(true); try { await api('/api/settings', 'POST', mergedDraft()); setSaved(true); setUpdateInfo(await api<UpdateCheckResult>('/api/update-check?force=1')); } finally { setCheckingUpdate(false); } })()}><RefreshCw size={15} />확인</Button>
+          <Button busy={checkingUpdate} onClick={() => void (async () => { setCheckingUpdate(true); task.setError(null); try { await api('/api/settings', 'POST', mergedDraft()); setSaved(true); setUpdateInfo(await api<UpdateCheckResult>('/api/update-check?force=1')); } catch (err) { task.setError(errorMessage(err)); } finally { setCheckingUpdate(false); } })()}><RefreshCw size={15} />확인</Button>
         </div>
         {updateInfo && <p className="field-hint">{!updateInfo.configured ? 'GitHub 저장소 주소를 입력하고 확인을 눌러 주세요.' : updateInfo.error ? `확인 실패: ${updateInfo.error}` : updateInfo.updateAvailable ? `새 버전 v${updateInfo.latestVersion}이 출시되었어요! (현재 v${updateInfo.currentVersion})` : `최신 버전을 사용 중이에요 (v${updateInfo.currentVersion}${updateInfo.latestVersion ? ` · 최신 v${updateInfo.latestVersion}` : ''}).`}</p>}
       </section>
@@ -74,7 +76,7 @@ export function SettingsDialog({ state, theme, onSelectTheme, onClose, refresh, 
     {tab === 'llm' && <LlmSettingsPanel state={state} refresh={refresh} />}
     {tab === 'accounts' && <AccountsPanel state={state} refresh={refresh} />}
     {tab === 'integration' && <IntegrationPanel />}
-    {tab === 'backup' && <BackupPanel state={state} theme={theme} onSelectTheme={onSelectTheme} refresh={refresh} onSettingsRestored={next => { setDraft({ ...next }); setSaved(false); }} />}
+    {tab === 'backup' && <BackupPanel state={state} theme={theme} onSelectTheme={onSelectTheme} refresh={refresh} onBusyChange={setBackupBusy} onSettingsRestored={next => { setDraft({ ...next }); setSaved(false); }} />}
   </Dialog>;
 }
 
@@ -137,11 +139,12 @@ function RisuIntegrationPanel() {
 function IntegrationPanel() {
   const [details, setDetails] = useState<IntegrationInfo | null>(null);
   const task = useTask();
-  useEffect(() => { void task.run(async () => setDetails(await api<IntegrationInfo>('/api/integration'))); }, []);
+  const load = () => task.run(async () => setDetails(await api<IntegrationInfo>('/api/integration')));
+  useEffect(() => { void load(); }, []);
   return <div className="settings-content">
     <div className="inline-note"><Cable size={20} /><p>외부 AI 앱(Codex·Antigravity 등)과 MCP로 연결해 캐릭터 시트·프리셋·생성 작업을 연동할 수 있어요.</p></div>
     <ErrorNotice message={task.error} />
-    {details ? <><div className="section-heading"><h3>Codex MCP 설정</h3><CopyButton value={details.codexConfig} /></div><pre className="code-block">{details.codexConfig}</pre><div className="section-heading"><h3>Antigravity MCP 설정</h3><CopyButton value={details.antigravityConfig} /></div><pre className="code-block">{details.antigravityConfig}</pre></> : <p className="muted">{task.busy ? '연결 정보를 불러오는 중…' : '연결 정보를 불러오지 못했어요.'}</p>}
+    {details ? <><div className="section-heading"><h3>Codex MCP 설정</h3><CopyButton value={details.codexConfig} /></div><pre className="code-block">{details.codexConfig}</pre><div className="section-heading"><h3>Antigravity MCP 설정</h3><CopyButton value={details.antigravityConfig} /></div><pre className="code-block">{details.antigravityConfig}</pre></> : <div className="button-row"><p className="muted">{task.busy ? '연결 정보를 불러오는 중…' : '연결 정보를 불러오지 못했어요.'}</p>{!task.busy && <Button onClick={() => void load()}><RefreshCw size={15} />다시 시도</Button>}</div>}
     <RisuIntegrationPanel />
   </div>;
 }

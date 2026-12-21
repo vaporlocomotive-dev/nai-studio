@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, Archive, Check, Download, RotateCcw, Upload, X } from 'lucide-react';
 import type { Settings, StudioState } from '../shared/types';
 import { apiDownload, apiUploadRaw, bytes } from './api';
@@ -31,12 +31,14 @@ export function BackupPanel({
   onSelectTheme,
   refresh,
   onSettingsRestored,
+  onBusyChange,
 }: {
   state: StudioState;
   theme: ThemeId;
   onSelectTheme: (theme: ThemeId) => void;
   refresh: () => Promise<void>;
   onSettingsRestored: (settings: Settings) => void;
+  onBusyChange?: (busy: boolean) => void;
 }) {
   const [includeHistoryAssets, setIncludeHistoryAssets] = useState(true);
   const [includeSecrets, setIncludeSecrets] = useState(false);
@@ -51,11 +53,29 @@ export function BackupPanel({
   const [restoreResult, setRestoreResult] = useState<RestoreResponse | null>(null);
 
   const fileInput = useRef<HTMLInputElement>(null);
+  const mountedRef = useRef(true);
   const exportTask = useTask();
   const restoreTask = useTask(refresh);
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  useEffect(() => {
+    onBusyChange?.(restoreTask.busy || exportTask.busy);
+    return () => { onBusyChange?.(false); };
+  }, [restoreTask.busy, exportTask.busy, onBusyChange]);
+
   function selectFile(picked: File | null) {
     if (restoreTask.busy || !picked) return;
+    if (!picked.name.toLowerCase().endsWith('.zip')) {
+      setFile(null);
+      setConfirmReplace(false);
+      setRestoreResult(null);
+      restoreTask.setError('백업 파일(.zip)만 선택할 수 있어요.');
+      return;
+    }
     setFile(picked);
     setConfirmReplace(false);
     setRestoreResult(null);
@@ -69,7 +89,9 @@ export function BackupPanel({
       { includeSecrets, includeHistoryAssets, theme },
       `nyoru-studio-backup-${new Date().toISOString().slice(0, 10)}.zip`,
     );
-    setExportNotice(`백업 파일을 다운로드했어요 (${res.filename} · ${bytes(res.size)}).`);
+    if (mountedRef.current) {
+      setExportNotice(`백업 파일을 다운로드했어요 (${res.filename} · ${bytes(res.size)}).`);
+    }
   }
 
   async function runRestore() {
@@ -79,6 +101,7 @@ export function BackupPanel({
       'x-restore-settings': mode === 'replace' || applySettings ? '1' : '0',
       'x-restore-secrets': restoreSecrets ? '1' : '0',
     });
+    if (!mountedRef.current) return;
     if (res.restoredSettings) onSettingsRestored(res.restoredSettings);
     if (res.theme && THEMES.some(t => t.id === res.theme)) onSelectTheme(res.theme as ThemeId);
     setRestoreResult(res);

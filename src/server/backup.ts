@@ -364,6 +364,36 @@ export async function openZipReader(filePath: string, maxUnpackedBytes = MAX_BAC
   }
 }
 
+export async function cleanupOrphanedRestoreArtifacts(dataDir: string, importsDir: string): Promise<{ removedDirs: number; removedFiles: number }> {
+  let removedDirs = 0;
+  let removedFiles = 0;
+  const dataEntries = await readdir(dataDir).catch(() => [] as string[]);
+  for (const name of dataEntries) {
+    if (!name.startsWith('restore-stage-')) continue;
+    let target: string;
+    try {
+      target = resolveInsideDir(dataDir, name);
+      const info = await lstat(target).catch(() => null);
+      if (!info || info.isSymbolicLink() || !info.isDirectory()) continue;
+      await rm(target, { recursive: true, force: true });
+      removedDirs++;
+    } catch { /* best-effort cleanup */ }
+  }
+  const importEntries = await readdir(importsDir).catch(() => [] as string[]);
+  for (const name of importEntries) {
+    if (!/^restore-[0-9a-f]+\.zip$/i.test(name)) continue;
+    let target: string;
+    try {
+      target = resolveInsideDir(importsDir, name);
+      const info = await lstat(target).catch(() => null);
+      if (!info || info.isSymbolicLink() || !info.isFile()) continue;
+      await unlink(target);
+      removedFiles++;
+    } catch { /* best-effort cleanup */ }
+  }
+  return { removedDirs, removedFiles };
+}
+
 const safeIdSchema = z.string().regex(/^[A-Za-z0-9_-]{1,160}$/);
 const uuidSchema = z.uuid();
 const safeText = z.string().max(1_000_000);
@@ -856,11 +886,8 @@ export async function restoreStudioBackup(
     }
 
     // Phase 2: Pause background queue / active runs, move staged assets, and commit atomically in SQLite.
+    const wasPaused = store.paused;
     studio.pause();
-    if (options.mode === 'replace') {
-      studio.clearJobs({ scope: 'active' });
-      options.llmAgent?.resetForReplace(studio);
-    }
 
     const applySecrets = Boolean(manifest.includesSecrets && options.restoreSecrets !== false);
     const applySettings = options.mode === 'replace' || options.applySettings !== false;
@@ -1189,7 +1216,13 @@ export async function restoreStudioBackup(
           }
         }
       }
+      if (!wasPaused) studio.resume();
       throw err;
+    }
+
+    if (options.mode === 'replace') {
+      studio.clearJobs({ scope: 'active' });
+      options.llmAgent?.resetForReplace(studio);
     }
 
     // Phase 3: Remove orphaned regular non-symlink files on disk in replace mode.

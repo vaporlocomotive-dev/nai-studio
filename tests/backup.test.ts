@@ -3,12 +3,13 @@ import test, { type TestContext } from 'node:test';
 import { once } from 'node:events';
 import net from 'node:net';
 import { randomBytes } from 'node:crypto';
-import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import AdmZip from 'adm-zip';
 import sharp from 'sharp';
+import { cleanupOrphanedRestoreArtifacts, restoreStudioBackup } from '../src/server/backup.js';
 import { createApp } from '../src/server/index.js';
 import { LlmAgentManager } from '../src/server/llm-agent.js';
 import { Store } from '../src/server/store.js';
@@ -869,4 +870,83 @@ test('POST /api/backup/restore accepts small single-packet buffered ZIP and reje
   const afterAbortRes = await sendRaw(zipBuf);
   assert.match(afterAbortRes, /^HTTP\/1\.1 200 /, afterAbortRes);
   await waitForEmptyImports('post-abort valid restore');
+});
+
+test('cleanupOrphanedRestoreArtifacts sweeps orphan staging dirs/temp zips safely and failed replace preserves paused/jobs/llmRuns', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'nai-backup-orphan-'));
+  const store = new Store(dir, Buffer.alloc(32, 55));
+  const studio = new Studio(store, { startWorker: false });
+  const llmAgent = new LlmAgentManager({ retryDelaysMs: [5] });
+  t.after(async () => {
+    await studio.close();
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  // 1. Orphan cleanup removes matching dirs/files, ignores unrelated items, and skips symlinks
+  const orphanStage = path.join(dir, 'restore-stage-stale-123');
+  const unrelatedDir = path.join(dir, 'keep-dir');
+  const orphanZip = path.join(store.importsDir, 'restore-deadbeef0123.zip');
+  const unrelatedFile = path.join(store.importsDir, 'keep.zip');
+  await mkdir(orphanStage, { recursive: true });
+  await mkdir(unrelatedDir, { recursive: true });
+  await writeFile(path.join(orphanStage, 'tmp.png'), 'x');
+  await writeFile(orphanZip, 'zip');
+  await writeFile(unrelatedFile, 'keep');
+
+  const outsideTarget = await mkdtemp(path.join(os.tmpdir(), 'nai-backup-keep-ext-'));
+  t.after(() => rm(outsideTarget, { recursive: true, force: true }));
+  const stageLink = path.join(dir, 'restore-stage-symlink');
+  let linkCreated = false;
+  try {
+    await symlink(outsideTarget, stageLink, process.platform === 'win32' ? 'junction' : 'dir');
+    linkCreated = true;
+  } catch { /* ignore if OS blocks */ }
+
+  const swept = await cleanupOrphanedRestoreArtifacts(dir, store.importsDir);
+  assert.equal(swept.removedDirs, 1);
+  assert.equal(swept.removedFiles, 1);
+  assert.deepEqual((await readdir(store.importsDir)).sort(), ['keep.zip']);
+  assert.ok((await readdir(dir)).includes('keep-dir'));
+  if (linkCreated) {
+    assert.ok((await readdir(outsideTarget)).length === 0);
+    assert.ok((await readdir(dir)).includes('restore-stage-symlink'));
+  }
+
+  // 2. Failed replace restore must preserve wasPaused=false, active jobs, and llmAgent runs
+  const ts = new Date().toISOString();
+  const prof = store.addLlmProfile({
+    name: 'KeepRun', provider: 'openai-compatible', baseUrl: 'https://api.example.com/v1', model: 'gpt-test', apiKey: 'sk-keep',
+  });
+  store.saveLlmRun({
+    id: 'run-keep-1', mode: 'chat', profileId: prof.id, profileName: prof.name, model: prof.model, status: 'completed',
+    startedAt: ts, instruction: 'hi', allowQueueGeneration: false, concurrency: 1,
+    targetProjectIds: [], completedProjectIds: [], failedProjectIds: [], resumable: false,
+    totalProjects: 0, completedProjects: 0, failedProjects: 0,
+    usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 }, steps: [], reply: 'ok',
+  });
+  const proj = studio.createProject({ name: 'KeepProj', characterTags: '1girl' });
+  studio.updatePreset(proj.id, proj.presets[0]!.id, { prompt: 'smile' });
+  studio.enqueue({ projectIds: [proj.id], presetIds: [proj.presets[0]!.id] });
+  store.paused = false;
+
+  const missingAssetZip = path.join(dir, 'bad-replace.zip');
+  const badZ = new AdmZip();
+  badZ.addFile('studio-backup.json', Buffer.from(JSON.stringify({
+    format: 'nyoru-studio-backup', version: 1, createdAt: ts, includesSecrets: false,
+    settings: DEFAULT_SETTINGS, styles: [], modules: [], risuPresets: [], llmProfiles: [],
+    folders: [], projects: [], snapshots: [],
+    assets: [{
+      id: '99999999-9999-4999-8999-999999999999', projectId: proj.id, presetId: null,
+      filename: 'missing.png', mime: 'image/png', width: 8, height: 8, size: 10, createdAt: ts,
+      kind: 'imported', url: '/assets-store/99999999-9999-4999-8999-999999999999.png',
+      archivePath: 'assets/99999999-9999-4999-8999-999999999999.png',
+    }],
+  }), 'utf8'));
+  await writeFile(missingAssetZip, badZ.toBuffer());
+
+  await assert.rejects(() => restoreStudioBackup(studio, missingAssetZip, { mode: 'replace', llmAgent }));
+  assert.equal(store.paused, false);
+  assert.equal(store.list('jobs').length, 1);
+  assert.equal(llmAgent.listRuns(studio).length, 1);
 });

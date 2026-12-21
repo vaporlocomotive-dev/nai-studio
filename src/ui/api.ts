@@ -13,7 +13,7 @@ async function csrf(): Promise<string> {
 async function fetchWithCsrf(path: string, buildInit: (token?: string) => RequestInit, needCsrf: boolean): Promise<Response> {
   let token = needCsrf ? await csrf() : undefined;
   let response = await fetch(path, buildInit(token));
-  if (needCsrf && response.status === 403) {
+  if (needCsrf && response.status === 403 && response.headers.get('x-studio-csrf-error') === '1') {
     csrfPromise = undefined;
     token = await csrf();
     response = await fetch(path, buildInit(token));
@@ -50,7 +50,11 @@ export async function apiDownload(path: string, body: unknown, fallbackFilename:
   }
   const cd = response.headers.get('content-disposition') ?? '';
   const match = /filename\*=UTF-8''([^;]+)|filename="([^"]+)"/i.exec(cd);
-  const filename = match ? decodeURIComponent(match[1] ?? match[2] ?? fallbackFilename) : fallbackFilename;
+  let filename = fallbackFilename;
+  if (match) {
+    const rawName = match[1] ?? match[2] ?? fallbackFilename;
+    try { filename = decodeURIComponent(rawName); } catch { filename = rawName; }
+  }
   const blob = await response.blob();
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');

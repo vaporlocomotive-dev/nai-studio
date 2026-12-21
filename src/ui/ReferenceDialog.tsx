@@ -88,8 +88,8 @@ export function ReferenceItemControls({ draft, model, asset, onChange, onRemove 
       {isV5 ? <>
         <Field label={`강도 (0 ~ 5 · 현재 ${draft.strength})`} hint="기본 1이 중간점이에요. 화풍이나 의상이 약하면 1.5 ~ 3 이상으로 높여 보세요.">
           <div className="ref-slider-row">
-            <input type="range" min={0} max={5} step={0.05} value={Math.min(5, Math.max(0, draft.strength))} onChange={e => onChange({ ...draft, strength: Number(e.target.value) })} />
-            <input type="number" min={0} max={5} step={0.05} value={draft.strength} onChange={e => onChange({ ...draft, strength: Number(e.target.value) })} />
+            <input type="range" min={0} max={5} step={0.05} value={Math.min(5, Math.max(0, draft.strength))} onChange={e => onChange({ ...draft, strength: Math.min(5, Math.max(0, Number(e.target.value))) })} />
+            <input type="number" min={0} max={5} step={0.05} value={draft.strength} onChange={e => onChange({ ...draft, strength: Math.min(5, Math.max(0, Number(e.target.value))) })} />
           </div>
         </Field>
         {(draft.mode === 'character' || draft.mode === 'character&style') && (
@@ -103,10 +103,10 @@ export function ReferenceItemControls({ draft, model, asset, onChange, onRemove 
       </> : <>
         <div className="form-grid compact">
           <Field label="강도 (0 ~ 1)">
-            <input type="number" min={0} max={1} step={0.05} value={draft.strength} onChange={e => onChange({ ...draft, strength: Number(e.target.value) })} />
+            <input type="number" min={0} max={1} step={0.05} value={draft.strength} onChange={e => onChange({ ...draft, strength: Math.min(1, Math.max(0, Number(e.target.value))) })} />
           </Field>
           <Field label="충실도 (0 ~ 1)">
-            <input type="number" min={0} max={1} step={0.05} value={draft.fidelity} onChange={e => onChange({ ...draft, fidelity: Number(e.target.value) })} />
+            <input type="number" min={0} max={1} step={0.05} value={draft.fidelity} onChange={e => onChange({ ...draft, fidelity: Math.min(1, Math.max(0, Number(e.target.value))) })} />
           </Field>
         </div>
         {(draft.mode === 'outfit' || draft.strength > 1) && (
@@ -179,8 +179,10 @@ export function ReferenceDialog({ project, state, effectiveSettings, refresh, on
   function removeItem(index: number) {
     const next = drafts.filter((_, i) => i !== index);
     setDrafts(next);
+    setDirty(true);
     void task.run(async () => {
       await api(`/api/projects/${project.id}`, 'PATCH', { references: next });
+      await refresh();
       setDirty(false);
     });
   }
@@ -191,9 +193,11 @@ export function ReferenceDialog({ project, state, effectiveSettings, refresh, on
     void task.run(async () => {
       let currentRefs = [...drafts];
       const initialCount = currentRefs.length;
+      let skippedCount = 0;
+      let uploadError: unknown = null;
       try {
         for (const file of list) {
-          if (currentRefs.length >= 16) break;
+          if (currentRefs.length >= 16) { skippedCount++; continue; }
           const form = new FormData();
           form.append('file', file);
           form.append('kind', 'reference');
@@ -201,12 +205,22 @@ export function ReferenceDialog({ project, state, effectiveSettings, refresh, on
           const enabled = currentRefs.filter(r => r.enabled).length < 8;
           currentRefs = [...currentRefs, { assetId: created.id, enabled, strength: 1, fidelity: 1, mode: 'character' }];
         }
+      } catch (err) {
+        uploadError = err;
       } finally {
         if (currentRefs.length > initialCount) {
-          await api(`/api/projects/${project.id}`, 'PATCH', { references: currentRefs });
-          setDrafts(currentRefs);
-          setDirty(false);
+          try {
+            await api(`/api/projects/${project.id}`, 'PATCH', { references: currentRefs });
+            setDrafts(currentRefs);
+            setDirty(false);
+          } catch (patchErr) {
+            if (!uploadError) uploadError = patchErr;
+          }
         }
+      }
+      if (uploadError) throw uploadError;
+      if (skippedCount > 0) {
+        task.setError(`참고 이미지는 최대 16장까지 등록할 수 있어 초과 파일 ${skippedCount}장은 제외했어요.`);
       }
     });
   }

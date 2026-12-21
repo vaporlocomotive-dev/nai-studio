@@ -712,6 +712,7 @@ export class Studio {
     const job = this.store.list<Job>('jobs').find(j=>j.status==='queued'); if (!job) return;
     this.busy=true;
     let calledProvider = false;
+    let generatedOk = false;
     try {
       const project = this.store.get<Project>('projects',job.projectId), preset = project?.presets.find(p=>p.id===job.presetId);
       if (!project || !preset || !preset.enabled || preset.suppressed) { this.store.put('jobs',{...job,status:'cancelled',completedAt:now()}); return; }
@@ -733,6 +734,7 @@ export class Studio {
       this.store.put('jobs',{...job,status:'running',startedAt:now(),accountId:account.id});
       calledProvider = true;
       const result=await this.generate({token:this.store.token(account.id),settings:job.settings,prompt:job.prompt,negativePrompt:job.negativePrompt,seed:job.seed,references:refs,signal:this.abort.signal});
+      generatedOk = true;
       const afterGen = this.store.get<Job>('jobs',job.id);
       if (this.closed || !afterGen || afterGen.status==='cancelled') return;
       const latest = this.store.get<Project>('projects',job.projectId), latestPreset=latest?.presets.find(x=>x.id===job.presetId);
@@ -741,22 +743,22 @@ export class Studio {
       const asset=await this.saveAsset(job.projectId,job.presetId,result.buffer,'generated',`${job.presetLabel}.png`,!stale,{prompt:job.prompt,negativePrompt:job.negativePrompt,seed:job.seed,settings:job.settings,accountId:account.id},stale,{projectRevision:job.projectRevision,presetRevision:job.presetRevision,jobId:job.id});
       const afterSave = this.store.get<Job>('jobs',job.id);
       if(!afterSave || afterSave.status==='cancelled')return;
-      this.store.put('jobs',{...afterSave,status:'completed',assetId:asset.id,completedAt:now(),...(asset.stale?{error:'생성 중 수동 수정이 있어 이전 결과를 기록에만 보관했습니다.'}:{})});
+      this.store.put('jobs',{...afterSave,status:'completed',assetId:asset.id,completedAt:now(),error:asset.stale?'생성 중 수동 수정이 있어 이전 결과를 기록에만 보관했습니다.':undefined});
       this.store.pruneTerminalJobs(500);
     } catch(e) {
       const currentJob = this.store.get<Job>('jobs',job.id);
       if (!this.closed && currentJob && currentJob.status!=='cancelled') {
         const kind=e instanceof NovelAIError?e.kind:'invalid';
-        let status: Job['status'] = kind==='uncertain'?'uncertain':kind==='rate_limit'||kind==='quota'||kind==='server'||e instanceof StudioError?'waiting':'failed';
+        let status: Job['status'] = generatedOk ? 'failed' : kind==='uncertain'?'uncertain':kind==='rate_limit'||kind==='quota'||kind==='server'||e instanceof StudioError?'waiting':'failed';
         this.store.put('jobs',{...currentJob,status,error:e instanceof Error?e.message:'생성에 실패했습니다.',completedAt:status==='waiting'?undefined:now()});
         // Definite quota failures may rotate on the next dispatch; unknown outcomes never auto-retry.
-        if (kind==='quota' && job.settings.autoSwitchAccounts) {
+        if (!generatedOk && kind==='quota' && job.settings.autoSwitchAccounts) {
           const failedAccountId=currentJob.accountId ?? this.store.meta<string>('activeAccountId');
           if(failedAccountId && this.store.get('accounts',failedAccountId))this.store.updateAccount(failedAccountId,{unavailable:true,status:'exhausted',quota:0});
           const activeId=this.store.meta<string>('activeAccountId');
           const healthy=this.store.accounts().filter(a=>a.enabled&&a.id!==failedAccountId&&a.status!=='invalid'&&a.status!=='exhausted');
           const next=healthy.find(a=>a.id===activeId) ?? healthy.sort((a,b)=>a.priority-b.priority)[0];
-          if(next){this.store.setMeta('activeAccountId',next.id);this.store.put('jobs',{...this.store.get<Job>('jobs',job.id)!,status:'queued'});}else this.store.paused=true;
+          if(next){this.store.setMeta('activeAccountId',next.id);this.store.put('jobs',{...this.store.get<Job>('jobs',job.id)!,status:'queued',error:undefined,completedAt:undefined});}else this.store.paused=true;
         } else if (['waiting','uncertain'].includes(status)) this.store.paused=true;
         this.store.pruneTerminalJobs(500);
       }
@@ -966,28 +968,34 @@ export class Studio {
         if (!preset.resultAssetId) continue;
         const asset = this.store.get<Asset>('assets', preset.resultAssetId);
         if (!asset) continue;
+        let buf: Buffer;
         try {
-          const buf = await readFile(this.assetPath(asset.id));
-          const ext = path.extname(asset.url).toLowerCase();
-          if (!ALLOWED_IMAGE_EXTENSIONS.has(ext)) continue;
-          const baseImg = sanitize(preset.key, preset.id);
-          let imgName = baseImg;
-          let imgSuffix = 2;
-          while (usedImageNames.has(imgName.toLowerCase())) imgName = `${baseImg}_${imgSuffix++}`;
-          usedImageNames.add(imgName.toLowerCase());
-          addEntry(`${dir}/images/${imgName}${ext}`, buf);
-        } catch { /* skip missing asset file */ }
+          buf = await readFile(this.assetPath(asset.id));
+        } catch { /* skip missing asset file */
+          continue;
+        }
+        const ext = path.extname(asset.url).toLowerCase();
+        if (!ALLOWED_IMAGE_EXTENSIONS.has(ext)) continue;
+        const baseImg = sanitize(preset.key, preset.id);
+        let imgName = baseImg;
+        let imgSuffix = 2;
+        while (usedImageNames.has(imgName.toLowerCase())) imgName = `${baseImg}_${imgSuffix++}`;
+        usedImageNames.add(imgName.toLowerCase());
+        addEntry(`${dir}/images/${imgName}${ext}`, buf);
       }
       for (let i = 0; i < p.references.length; i++) {
         const ref = p.references[i]!;
         const asset = this.store.get<Asset>('assets', ref.assetId);
         if (!asset) continue;
+        let buf: Buffer;
         try {
-          const buf = await readFile(this.assetPath(asset.id));
-          const ext = path.extname(asset.url).toLowerCase();
-          if (!ALLOWED_IMAGE_EXTENSIONS.has(ext)) continue;
-          addEntry(`${dir}/references/ref_${i + 1}${ext}`, buf);
-        } catch { /* skip missing reference file */ }
+          buf = await readFile(this.assetPath(asset.id));
+        } catch { /* skip missing reference file */
+          continue;
+        }
+        const ext = path.extname(asset.url).toLowerCase();
+        if (!ALLOWED_IMAGE_EXTENSIONS.has(ext)) continue;
+        addEntry(`${dir}/references/ref_${i + 1}${ext}`, buf);
       }
     }
     return {

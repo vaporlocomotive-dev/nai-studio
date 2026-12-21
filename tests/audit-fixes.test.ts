@@ -1,7 +1,7 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, rmSync, symlinkSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
@@ -10,12 +10,13 @@ import AdmZip from 'adm-zip';
 import sharp from 'sharp';
 import { createApp, runAutomation } from '../src/server/index.js';
 import { Store } from '../src/server/store.js';
-import { Studio } from '../src/server/studio.js';
+import { Studio, StudioError } from '../src/server/studio.js';
 import { LlmAgentManager, cleanGeminiSchema, validateLlmBaseUrlError } from '../src/server/llm-agent.js';
 import { lookupPromptTags } from '../src/server/tag-lookup.js';
 import { validateAgentTags, agentPlanSchema } from '../src/server/validation.js';
 import { inspectPromptPlan, validatePromptPlan } from '../src/server/prompt-policy.js';
 import { inlineToolSchema } from '../src/server/mcp-schema.js';
+import { NovelAIError } from '../src/server/novelai.js';
 import { applyGithubUpdate, applyUpdateZipBuffer, checkGithubUpdate, isNewerVersion } from '../src/server/updater.js';
 import { assertNoSymlinkInSubpathSync, isUncOrDevicePath } from '../src/server/path-safety.js';
 import { getAssetForEdit, importEditedAsset } from '../src/server/codex-repair.js';
@@ -600,4 +601,90 @@ test('f302f05 parity: mixed-slash UNC/device blocking, dangling symlinks/junctio
 
   mode = 'bad-port-dl';
   await assert.rejects(() => applyGithubUpdate(stageRoot, 'old-owner/nai-studio'), /신뢰할 수 없는/);
+});
+
+test('Round 3 fixes: CSRF-only 403 header, post-generation save failure status, quota requeue error clear, updater rollback', async t => {
+  // 1. X-Studio-Csrf-Error: 1 set ONLY on CSRF 403, not on policy 403 (locked external .risup route)
+  const { store, studio } = setupTempStudio(t);
+  const app = createApp(studio);
+  const server = app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); }));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  const csrfFail = await fetch(`${base}/api/settings`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+  });
+  assert.equal(csrfFail.status, 403);
+  assert.equal(csrfFail.headers.get('x-studio-csrf-error'), '1');
+
+  const { csrfToken } = await (await fetch(`${base}/api/session`)).json() as { csrfToken: string };
+  studio.saveSettings({ allowMcpAgentCall: true });
+  const policyFail = await fetch(`${base}/api/llm/risu-presets/import`, {
+    method: 'POST', headers: { 'x-studio-csrf': csrfToken },
+  });
+  assert.equal(policyFail.status, 403);
+  assert.equal(policyFail.headers.get('x-studio-csrf-error'), null);
+
+  // 2. Post-generation saveAsset StudioError marks job failed (never waiting)
+  let genMode: 'quota' | 'save-fail' = 'quota';
+  const f2 = setupTempStudio(t, {
+    startWorker: false,
+    subscription: async () => ({ active: true, tier: 3, quota: 80, unavailable: false, anlas: 100 }),
+    generate: async () => {
+      if (genMode === 'quota') throw new NovelAIError('quota', 'quota exhausted');
+      return { buffer: TINY_PNG, mime: 'image/png' };
+    },
+  });
+  f2.store.addAccount('Acc1', 'fake-token-account-11111111');
+  f2.store.addAccount('Acc2', 'fake-token-account-22222222');
+  const proj = f2.studio.createProject({ name: 'TickTest', characterTags: '1girl' });
+  f2.studio.updatePreset(proj.id, proj.presets[0]!.id, { prompt: 'smile' });
+  f2.studio.enqueue({ projectIds: [proj.id], presetIds: [proj.presets[0]!.id] });
+
+  // Quota failure auto-switches & requeues WITHOUT retaining stale error/completedAt
+  await f2.studio.tick();
+  const requeued = f2.store.list<Job>('jobs')[0]!;
+  assert.equal(requeued.status, 'queued');
+  assert.equal(requeued.error, undefined);
+  assert.equal(requeued.completedAt, undefined);
+
+  // Deterministic post-generation saveAsset StudioError marks failed (not waiting) and does not pause queue
+  genMode = 'save-fail';
+  (f2.studio as unknown as { nextRun: number }).nextRun = 0;
+  f2.studio.saveAsset = async () => { throw new StudioError('disk full', 500); };
+  await f2.studio.tick();
+  const afterSaveFail = f2.store.list<Job>('jobs')[0]!;
+  assert.equal(afterSaveFail.status, 'failed');
+  assert.equal(f2.store.paused, false);
+
+  // 3. applyUpdateZipBuffer rejects symlink parent with real target file and rolls back prior writes on mid-loop failure
+  const updDir = mkdtempSync(path.join(os.tmpdir(), 'nai-upd-rollback-'));
+  const outsideTarget = mkdtempSync(path.join(os.tmpdir(), 'nai-upd-rb-ext-'));
+  t.after(() => { rmSync(updDir, { recursive: true, force: true }); rmSync(outsideTarget, { recursive: true, force: true }); });
+  writeFileSync(path.join(updDir, 'README.md'), 'ORIGINAL_README', 'utf8');
+  writeFileSync(path.join(outsideTarget, 'evil.ts'), 'OUTSIDE_SENTINEL', 'utf8');
+  mkdirSync(path.join(updDir, 'src'), { recursive: true });
+  const badLink = path.join(updDir, 'src', 'blocked');
+  let linkMade = false;
+  try {
+    symlinkSync(outsideTarget, badLink, process.platform === 'win32' ? 'junction' : 'dir');
+    linkMade = true;
+  } catch { /* ignore if OS blocks */ }
+  if (linkMade) {
+    const z = new AdmZip();
+    z.addFile('README.md', Buffer.from('NEW_README', 'utf8'));
+    z.addFile('src/blocked/evil.ts', Buffer.from('bad', 'utf8'));
+    assert.throws(() => applyUpdateZipBuffer(z.toBuffer(), updDir), /심볼릭 링크/);
+    assert.equal(readFileSync(path.join(updDir, 'README.md'), 'utf8'), 'ORIGINAL_README');
+    assert.equal(readFileSync(path.join(outsideTarget, 'evil.ts'), 'utf8'), 'OUTSIDE_SENTINEL');
+  }
+
+  // Real post-write rollback: second entry collides with an existing directory (EISDIR) after README.md is overwritten
+  mkdirSync(path.join(updDir, 'src', 'collide.ts'), { recursive: true });
+  const zRollback = new AdmZip();
+  zRollback.addFile('README.md', Buffer.from('OVERWRITTEN_README', 'utf8'));
+  zRollback.addFile('src/collide.ts', Buffer.from('cannot overwrite dir', 'utf8'));
+  assert.throws(() => applyUpdateZipBuffer(zRollback.toBuffer(), updDir));
+  assert.equal(readFileSync(path.join(updDir, 'README.md'), 'utf8'), 'ORIGINAL_README');
 });

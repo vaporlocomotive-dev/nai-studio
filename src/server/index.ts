@@ -21,7 +21,7 @@ import { LlmAgentManager, createLlmProfileCreateSchema, createLlmProfilePatchSch
 import { parseRisuPresetFile, renderRisuPresetPrompt } from './risup.js';
 import { loadHexToken, redactSecrets, sameSecret } from './security.js';
 import { UUID_PATTERN, assertNoNullByte, assertNoSymlinkInSubpathSync, assertRealFileInsideDir, isUncOrDevicePath, resolveInsideDir } from './path-safety.js';
-import { exportStudioBackup, MAX_BACKUP_ZIP_BYTES, restoreStudioBackup } from './backup.js';
+import { exportStudioBackup, MAX_BACKUP_ZIP_BYTES, restoreStudioBackup, cleanupOrphanedRestoreArtifacts } from './backup.js';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 export const HOST = process.env.NAI_STUDIO_HOST?.trim() || '127.0.0.1';
@@ -165,7 +165,7 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   app.use(express.json({limit:'12mb'}));
   app.get('/api/health',(_req,res)=>res.json({ok:true,name:'Nyoru Studio',version:PKG_VERSION}));
   app.get('/api/session',(_req,res)=>res.json({csrfToken:csrf}));
-  app.use('/api',(req,res,next)=>{if(['GET','HEAD','OPTIONS'].includes(req.method))return next();if(!sameSecret(req.get('x-studio-csrf')??'',csrf))return res.status(403).json({error:'화면 연결이 만료되었습니다. 새로고침해 주세요.'});next();});
+  app.use('/api',(req,res,next)=>{if(['GET','HEAD','OPTIONS'].includes(req.method))return next();if(!sameSecret(req.get('x-studio-csrf')??'',csrf)){res.setHeader('X-Studio-Csrf-Error','1');return res.status(403).json({error:'화면 연결이 만료되었습니다. 새로고침해 주세요.'});}next();});
   app.get('/api/state',(req,res)=>{
     const ver=`${bootId}:${studio.store.stateVersion}`;
     res.setHeader('X-Studio-State-Version',ver);
@@ -537,12 +537,13 @@ function acquireServerLock(dir:string){
   writeFileSync(file,value,{flag:'wx'});
   return ()=>{try{if(readFileSync(file,'utf8')===value)unlinkSync(file);}catch{}};
 }
-export function startServer(){
+export async function startServer(){
   const bindHost=resolveBindHost();
   if(!isLoopbackBindHost(bindHost))console.warn(`[security] 비로컬 주소(${bindHost})로 서버를 바인딩합니다. 신뢰할 수 없는 네트워크에 직접 노출하지 마세요.`);
   const release=acquireServerLock(DATA_DIR);let store:Store;
   try{store=new Store(DATA_DIR);}catch(error){release();throw error;}
   const studio=new Studio(store);let closing=false;
+  await cleanupOrphanedRestoreArtifacts(DATA_DIR,store.importsDir).catch(()=>{});
   const shutdown=(exitCode=0)=>{if(closing)return;closing=true;server.close(()=>{});void studio.close().then(()=>{store.close();release();process.exit(exitCode);});};
   let app:ReturnType<typeof createApp>;
   try{app=createApp(studio,{port:PORT,shutdown:()=>shutdown()});}catch(error){void studio.close();store.close();release();throw error;}
@@ -552,4 +553,4 @@ export function startServer(){
   process.once('exit',release);process.on('SIGINT',()=>shutdown());process.on('SIGTERM',()=>shutdown());
   return {server,studio,store};
 }
-if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){try{startServer();}catch(error){console.error(error instanceof Error?error.message:'서버 시작 실패');process.exitCode=1;}}
+if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){void startServer().catch(error=>{console.error(error instanceof Error?error.message:'서버 시작 실패');process.exitCode=1;});}

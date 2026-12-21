@@ -19,7 +19,7 @@ function masterKey(dir: string): Buffer {
   const filename = path.join(dir, windows ? 'vault.dpapi' : 'vault.key');
   function dpapi(value: Buffer, operation: 'Protect' | 'Unprotect') {
     const script = `Add-Type -AssemblyName System.Security; $v=[Convert]::FromBase64String([Console]::In.ReadToEnd()); $r=[Security.Cryptography.ProtectedData]::${operation}($v,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser); [Console]::Out.Write([Convert]::ToBase64String($r))`;
-    return Buffer.from(execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { input: value.toString('base64'), encoding: 'utf8', windowsHide: true, timeout: 15000 }).trim(), 'base64');
+    return Buffer.from(execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { input: value.toString('base64'), encoding: 'utf8', windowsHide: true, timeout: 45000 }).trim(), 'base64');
   }
   const readExisting = () => {
     const data = readFileSync(filename);

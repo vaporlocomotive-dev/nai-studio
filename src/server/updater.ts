@@ -1,10 +1,11 @@
-import { closeSync, constants as fsConstants, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs';
+import { closeSync, constants as fsConstants, lstatSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import type { UpdateCheckResult } from '../shared/types.js';
 import { assertNoSymlinkInSubpathSync, resolveInsideDir } from './path-safety.js';
 import { readSafeZip, validateArchiveEntryName } from './zip-safety.js';
 
 let cached: { repo: string; at: number; result: UpdateCheckResult & { zipAssetUrl?: string | null } } | null = null;
+let updateApplyInProgress = false;
 const CACHE_TTL_MS = 15 * 60 * 1000;
 const ALLOWED_PREFIXES = ['dist/', 'src/', 'scripts/', 'dictionaries/', 'presets/'];
 const ALLOWED_FILES = new Set(['package.json', 'package-lock.json', 'README.md', 'index.html', 'NAI-Studio.cmd', 'Stop-NAI-Studio.cmd', 'Nyoru-Studio.cmd', 'Stop-Nyoru-Studio.cmd', 'tsconfig.json', 'tsconfig.server.json', 'vite.config.ts', 'Dockerfile', 'compose.yaml', '.dockerignore']);
@@ -233,50 +234,105 @@ export function applyUpdateZipBuffer(zipBuffer: Buffer, rootDir: string): number
   }
 
   if (!prepared.length) throw new Error('적용 가능한 업데이트 파일을 찾지 못했습니다.');
-  for (const { dest, data } of prepared) {
+  const backups: Array<{ dest: string; existed: boolean; data?: Buffer }> = [];
+  const readFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  for (const { dest } of prepared) {
     assertNoSymlinkInSubpathSync(rootDir, dest);
-    mkdirSync(path.dirname(dest), { recursive: true });
-    assertNoSymlinkInSubpathSync(rootDir, dest);
-    const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | (fsConstants.O_NOFOLLOW ?? 0);
-    const fd = openSync(dest, flags, 0o666);
     try {
-      writeFileSync(fd, data);
-    } finally {
-      closeSync(fd);
+      const info = lstatSync(dest);
+      if (!info.isSymbolicLink() && info.isFile()) {
+        const fd = openSync(dest, readFlags);
+        try {
+          backups.push({ dest, existed: true, data: readFileSync(fd) });
+        } finally {
+          closeSync(fd);
+        }
+      } else {
+        backups.push({ dest, existed: false });
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') backups.push({ dest, existed: false });
+      else throw error;
     }
+  }
+  const touched: Array<{ dest: string; existed: boolean; data?: Buffer }> = [];
+  const writeFlags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | (fsConstants.O_NOFOLLOW ?? 0);
+  try {
+    for (let index = 0; index < prepared.length; index++) {
+      const { dest, data } = prepared[index]!;
+      const backup = backups[index]!;
+      assertNoSymlinkInSubpathSync(rootDir, dest);
+      mkdirSync(path.dirname(dest), { recursive: true });
+      assertNoSymlinkInSubpathSync(rootDir, dest);
+      const fd = openSync(dest, writeFlags, 0o666);
+      touched.push(backup);
+      try {
+        writeFileSync(fd, data);
+      } finally {
+        closeSync(fd);
+      }
+    }
+  } catch (err) {
+    for (let index = touched.length - 1; index >= 0; index--) {
+      const entry = touched[index]!;
+      try {
+        assertNoSymlinkInSubpathSync(rootDir, entry.dest);
+        if (entry.existed && entry.data !== undefined) {
+          const fd = openSync(entry.dest, writeFlags, 0o666);
+          try {
+            writeFileSync(fd, entry.data);
+          } finally {
+            closeSync(fd);
+          }
+        } else {
+          unlinkSync(entry.dest);
+        }
+      } catch { /* best-effort rollback */ }
+    }
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'EROFS' || code === 'EACCES' || code === 'EPERM') {
+      throw new Error('읽기 전용 파일 시스템(Docker 등)에서는 인앱 자동 업데이트를 쓸 수 없습니다. 새 이미지를 받거나 컨테이너를 다시 빌드해 주세요.');
+    }
+    throw err;
   }
   return prepared.length;
 }
 
 export async function applyGithubUpdate(rootDir: string, configuredRepo?: string): Promise<{ updatedTo: string; filesWritten: number }> {
-  const info = await checkGithubUpdate(rootDir, configuredRepo, true);
-  if (!info.updateAvailable || !info.latestVersion) throw new Error('적용할 새 업데이트가 없습니다.');
-  if (!info.zipAssetUrl) throw new Error('Release에 배포용 .zip 파일이 첨부되어 있지 않습니다. GitHub 페이지에서 직접 내려받아 주세요.');
-  const currentUrl = assertTrustedGithubDownloadUrl(info.zipAssetUrl);
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 30000);
-  let zipBuffer: Buffer;
+  if (updateApplyInProgress) throw new Error('이미 업데이트가 진행 중입니다.');
+  updateApplyInProgress = true;
   try {
-    const res = await fetchWithSafeRedirects(
-      currentUrl,
-      {
-        headers: { 'User-Agent': 'NAI-Studio-Updater' },
-        signal: controller.signal,
-      },
-      assertTrustedGithubDownloadUrl,
-      {
-        emptyLocation: '업데이트 다운로드 리다이렉트 주소가 비어 있습니다.',
-        tooManyRedirects: '업데이트 다운로드 리다이렉트 횟수가 너무 많습니다.',
-      },
-    );
-    if (!res.ok) throw new Error(`업데이트 파일 다운로드 실패 (${res.status})`);
-    zipBuffer = await readLimitedBuffer(res, 30 * 1024 * 1024);
-  } finally {
-    clearTimeout(timer);
-  }
+    const info = await checkGithubUpdate(rootDir, configuredRepo, true);
+    if (!info.updateAvailable || !info.latestVersion) throw new Error('적용할 새 업데이트가 없습니다.');
+    if (!info.zipAssetUrl) throw new Error('Release에 배포용 .zip 파일이 첨부되어 있지 않습니다. GitHub 페이지에서 직접 내려받아 주세요.');
+    const currentUrl = assertTrustedGithubDownloadUrl(info.zipAssetUrl);
 
-  const filesWritten = applyUpdateZipBuffer(zipBuffer, rootDir);
-  cached = null;
-  return { updatedTo: info.latestVersion, filesWritten };
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 30000);
+    let zipBuffer: Buffer;
+    try {
+      const res = await fetchWithSafeRedirects(
+        currentUrl,
+        {
+          headers: { 'User-Agent': 'NAI-Studio-Updater' },
+          signal: controller.signal,
+        },
+        assertTrustedGithubDownloadUrl,
+        {
+          emptyLocation: '업데이트 다운로드 리다이렉트 주소가 비어 있습니다.',
+          tooManyRedirects: '업데이트 다운로드 리다이렉트 횟수가 너무 많습니다.',
+        },
+      );
+      if (!res.ok) throw new Error(`업데이트 파일 다운로드 실패 (${res.status})`);
+      zipBuffer = await readLimitedBuffer(res, 30 * 1024 * 1024);
+    } finally {
+      clearTimeout(timer);
+    }
+
+    const filesWritten = applyUpdateZipBuffer(zipBuffer, rootDir);
+    cached = null;
+    return { updatedTo: info.latestVersion, filesWritten };
+  } finally {
+    updateApplyInProgress = false;
+  }
 }

@@ -35,7 +35,7 @@ export function RisuPresetPanel({ compact = false, locked = false, onChanged }: 
   const [selectedId, setSelectedId] = useState<string>('');
   const [controllerOpen, setControllerOpen] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
-  const updateSeq = useRef(0);
+  const updateSeqByKey = useRef(new Map<string, number>());
   const task = useTask();
 
   const loadPresets = async (preferId?: string) => {
@@ -69,21 +69,26 @@ export function RisuPresetPanel({ compact = false, locked = false, onChanged }: 
 
   const updateVariable = async (varKey: string, value: string) => {
     if (!selected) return;
-    const seq = ++updateSeq.current;
     const presetId = selected.id;
+    const token = `${presetId}:${varKey}`;
+    const seq = (updateSeqByKey.current.get(token) ?? 0) + 1;
+    updateSeqByKey.current.set(token, seq);
     // Optimistic update for snappy UI
     setPresets(prev => prev.map(p => p.id === presetId ? { ...p, variables: { ...p.variables, [varKey]: value } } : p));
     try {
       const updated = await api<RisuPromptPresetSummary>(`/api/llm/risu-presets/${presetId}`, 'PATCH', {
         variables: { [varKey]: value },
       });
-      if (seq !== updateSeq.current) return;
-      setPresets(prev => prev.map(p => p.id === updated.id ? updated : p));
+      if (updateSeqByKey.current.get(token) !== seq) return;
+      setPresets(prev => prev.map(p => p.id === updated.id
+        ? { ...p, updatedAt: updated.updatedAt, variables: { ...p.variables, [varKey]: updated.variables[varKey] ?? value } }
+        : p));
       onChanged?.();
     } catch (error) {
-      if (seq !== updateSeq.current) return;
-      task.setError(errorMessage(error));
-      void loadPresets(presetId);
+      if (updateSeqByKey.current.get(token) === seq) {
+        task.setError(errorMessage(error));
+        void loadPresets(presetId);
+      }
     }
   };
 
