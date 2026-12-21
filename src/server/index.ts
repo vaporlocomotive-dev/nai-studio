@@ -345,7 +345,7 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
     if(contentType!=='application/zip'&&contentType!=='application/octet-stream'){
       throw new StudioError('백업 복원은 application/zip 또는 application/octet-stream 형식만 지원합니다.',415);
     }
-    if(req.readableEnded||req.complete){
+    if(req.readableEnded||req.aborted||req.readableAborted||(req.destroyed&&!req.complete)){
       throw new StudioError('백업 파일 본문을 읽을 수 없습니다.',400);
     }
     const mode=z.enum(['merge','replace']).parse(req.get('x-restore-mode')??'merge');

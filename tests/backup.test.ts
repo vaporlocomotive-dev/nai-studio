@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { once } from 'node:events';
+import net from 'node:net';
 import { randomBytes } from 'node:crypto';
 import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
@@ -786,4 +787,86 @@ test('importing a nyoru-studio-backup ZIP via /api/import skips raw archive pers
   assert.ok(ampBody.warnings.some(w => w.includes('허용 한도')), `expected limit warning, got: ${ampBody.warnings.join(' | ')}`);
   assert.equal(dst.store.list<Asset>('assets').length, 1);
   assert.equal((await readdir(dst.store.importsDir)).length, 0);
+});
+
+test('POST /api/backup/restore accepts small single-packet buffered ZIP and rejects empty or aborted bodies cleanly', async t => {
+  const dst = await makeStudioServer(t, 88);
+  const port = Number(new URL(dst.base).port);
+  const ts = new Date().toISOString();
+  const z = new AdmZip();
+  z.addFile('studio-backup.json', Buffer.from(JSON.stringify({
+    format: 'nyoru-studio-backup',
+    version: 1,
+    createdAt: ts,
+    includesSecrets: false,
+    settings: DEFAULT_SETTINGS,
+    styles: [],
+    modules: [],
+    risuPresets: [],
+    llmProfiles: [],
+    folders: [],
+    projects: [],
+    assets: [],
+    snapshots: [],
+  }), 'utf8'));
+  const zipBuf = z.toBuffer();
+
+  const sendRaw = async (body: Buffer, contentLength = body.length, destroyEarly = false): Promise<string> => {
+    const sock = net.createConnection(port, '127.0.0.1');
+    await once(sock, 'connect');
+    const head = Buffer.from(
+      `POST /api/backup/restore HTTP/1.1\r\n` +
+      `Host: 127.0.0.1:${port}\r\n` +
+      `Content-Type: application/zip\r\n` +
+      `Content-Length: ${contentLength}\r\n` +
+      `x-studio-csrf: ${dst.csrfToken}\r\n` +
+      `x-restore-mode: merge\r\n` +
+      `x-restore-settings: 0\r\n` +
+      `Connection: close\r\n\r\n`,
+      'ascii',
+    );
+    const packet = Buffer.concat([head, body]);
+    sock.write(packet);
+    if (destroyEarly) {
+      await new Promise(resolve => setTimeout(resolve, 25));
+      sock.destroy();
+      return '';
+    }
+    const chunks: Buffer[] = [];
+    for await (const chunk of sock) chunks.push(chunk as Buffer);
+    return Buffer.concat(chunks).toString('utf8');
+  };
+
+  const waitForEmptyImports = async (label: string) => {
+    let remaining: string[] = [];
+    for (let i = 0; i < 40; i++) {
+      remaining = await readdir(dst.store.importsDir);
+      if (remaining.length === 0) return;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    assert.equal(remaining.length, 0, `${label} leaked temp files: ${remaining.join(', ')}`);
+  };
+
+  // 1. Valid small ZIP sent in a single TCP packet (where Node may set req.complete=true before reading) must succeed.
+  // Run multiple attempts to cover single-packet buffering timing across platforms.
+  for (let i = 0; i < 3; i++) {
+    const okRes = await sendRaw(zipBuf);
+    assert.match(okRes, /^HTTP\/1\.1 200 /, `attempt ${i + 1}: ${okRes}`);
+    assert.ok(okRes.includes('"ok":true'), `attempt ${i + 1}: ${okRes}`);
+  }
+  await waitForEmptyImports('single-packet valid restore');
+
+  // 2. Empty body must fail cleanly with HTTP 400.
+  const emptyRes = await sendRaw(Buffer.alloc(0));
+  assert.match(emptyRes, /^HTTP\/1\.1 400 /, emptyRes);
+  await waitForEmptyImports('empty body restore');
+
+  // 3. Aborted/truncated body must fail without leaving temp files or holding the restore lock.
+  await sendRaw(zipBuf.subarray(0, 16), zipBuf.length, true);
+  await waitForEmptyImports('aborted upload');
+
+  // Lock must have been released after abort.
+  const afterAbortRes = await sendRaw(zipBuf);
+  assert.match(afterAbortRes, /^HTTP\/1\.1 200 /, afterAbortRes);
+  await waitForEmptyImports('post-abort valid restore');
 });
