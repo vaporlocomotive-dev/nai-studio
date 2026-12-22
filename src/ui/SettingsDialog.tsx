@@ -23,9 +23,40 @@ export function SettingsDialog({ state, theme, onSelectTheme, onClose, refresh, 
   const [backupBusy, setBackupBusy] = useState(false);
   const task = useTask(refresh);
   const safeClose = () => { if (!backupBusy) onClose(); };
-  const change = <K extends keyof Settings>(key: K, value: Settings[K]) => { setSaved(false); setDraft(current => ({ ...current, [key]: value })); };
+  const change = <K extends keyof Settings>(key: K, value: Settings[K]) => {
+    setSaved(false);
+    setDraft(current => {
+      const next = { ...current, [key]: value };
+      if (key === 'model') {
+        const nextModel = value as Settings['model'];
+        if (nextModel.startsWith('v5')) {
+          if (next.guidance > 10) next.guidance = 10;
+          if (next.sampler === 'ddim_v3') next.sampler = 'k_euler_ancestral';
+        } else {
+          if (next.background === 'transparent') next.background = 'white';
+        }
+      }
+      return next;
+    });
+  };
   const mergedDraft = () => ({ ...draft, allowMcpAgentCall: state.settings.allowMcpAgentCall, agentSystemPrompt: state.settings.agentSystemPrompt });
-  const number = (key: keyof Settings, label: string, min: number, max?: number, step = 1, hint?: string) => <Field label={label} hint={hint}><input type="number" min={min} max={max} step={step} value={draft[key] as number} onChange={event => change(key, Number(event.target.value) as never)} /></Field>;
+  const number = (key: keyof Settings, label: string, min: number, max?: number, step = 1, hint?: string) => (
+    <Field label={label} hint={hint}>
+      <input
+        type="number"
+        min={min}
+        max={max}
+        step={step}
+        value={draft[key] as number}
+        onChange={event => {
+          if (event.target.value === '') return;
+          const parsed = Number(event.target.value);
+          if (!Number.isFinite(parsed)) return;
+          change(key, parsed as never);
+        }}
+      />
+    </Field>
+  );
   return <Dialog className="settings-dialog" title="스튜디오 설정" onClose={safeClose} footer={tab === 'prompts' || tab === 'generation' ? <><span className="save-indicator">{saved && <><Check size={15} /> 저장됨</>}</span><Button onClick={safeClose}>닫기</Button><Button variant="primary" busy={task.busy} onClick={() => void task.run(async () => { await api('/api/settings', 'POST', mergedDraft()); setSaved(true); })}>설정 저장</Button></> : tab === 'theme' || tab === 'backup' ? <Button variant="primary" disabled={backupBusy} onClick={safeClose}>닫기</Button> : undefined}>
     <div className="settings-tabs" role="tablist" aria-label="설정 분류">{([
       ['prompts', '화풍·퀄리티', LockKeyhole], ['generation', '생성 설정', SlidersHorizontal], ['theme', '테마', Palette], ['modules', '모듈·가이드북', BookOpen], ['llm', '내장 AI API', Bot], ['accounts', 'NAI 계정', KeyRound], ['integration', 'AI 연동', Cable], ['backup', '백업·복원', Archive],
@@ -66,7 +97,7 @@ export function SettingsDialog({ state, theme, onSelectTheme, onClose, refresh, 
           <Field label="GitHub 저장소" hint="예: owner/nai-studio 또는 GitHub 주소. 새 Release가 올라오면 상단에 알림을 띄워요.">
             <input value={draft.githubRepo ?? ''} onChange={event => change('githubRepo', event.target.value)} placeholder="예: owner/nai-studio" spellCheck={false} />
           </Field>
-          <Button busy={checkingUpdate} onClick={() => void (async () => { setCheckingUpdate(true); task.setError(null); try { await api('/api/settings', 'POST', mergedDraft()); setSaved(true); setUpdateInfo(await api<UpdateCheckResult>('/api/update-check?force=1')); } catch (err) { task.setError(errorMessage(err)); } finally { setCheckingUpdate(false); } })()}><RefreshCw size={15} />확인</Button>
+          <Button busy={checkingUpdate} onClick={() => void (async () => { setCheckingUpdate(true); task.setError(null); try { await api('/api/settings', 'POST', { githubRepo: draft.githubRepo ?? '' }); await refresh(); setUpdateInfo(await api<UpdateCheckResult>('/api/update-check?force=1')); } catch (err) { task.setError(errorMessage(err)); } finally { setCheckingUpdate(false); } })()}><RefreshCw size={15} />확인</Button>
         </div>
         {updateInfo && <p className="field-hint">{!updateInfo.configured ? 'GitHub 저장소 주소를 입력하고 확인을 눌러 주세요.' : updateInfo.error ? `확인 실패: ${updateInfo.error}` : updateInfo.updateAvailable ? `새 버전 v${updateInfo.latestVersion}이 출시되었어요! (현재 v${updateInfo.currentVersion})` : `최신 버전을 사용 중이에요 (v${updateInfo.currentVersion}${updateInfo.latestVersion ? ` · 최신 v${updateInfo.latestVersion}` : ''}).`}</p>}
       </section>
@@ -92,9 +123,16 @@ function AccountsPanel({ state, refresh }: { state: StudioState; refresh: () => 
 
 function AccountRow({ account, isActive, refresh }: { account: Account; isActive: boolean; refresh: () => Promise<void> }) {
   const [name, setName] = useState(account.name); const [priority, setPriority] = useState(account.priority);
+  const deletingRef = useRef(false);
   const task = useTask(refresh);
+  useEffect(() => { setName(account.name); }, [account.name]);
+  useEffect(() => { setPriority(account.priority); }, [account.priority]);
+  const clampPriority = (raw: string, fallback: number) => {
+    const val = Math.round(Number(raw));
+    return Number.isFinite(val) ? Math.min(999, Math.max(0, val)) : fallback;
+  };
   const statuses = { unchecked: '확인 전', ready: '사용 가능', exhausted: '할당량 소진', invalid: '토큰 확인 필요', error: '연결 오류' };
-  return <div className="account-row"><div className="account-heading"><div><strong>{account.name}</strong>{isActive && <span className="tag accent">현재 사용</span>}</div><span className={`status-dot ${account.status === 'ready' ? 'ready' : ''}`}>{statuses[account.status]}</span></div><div className="account-summary"><span>{account.tokenHint}</span><span>{account.tier === 3 ? 'Opus' : account.tier === null ? '구독 확인 전' : 'Opus 구독 필요'}</span><span>무료 잔량 {account.quota === null ? '확인 전' : `${account.quota}%`}</span><span>Anlas {account.anlas === null ? '—' : account.anlas.toLocaleString()}</span></div>{account.error && <p className="error-text">{account.error}</p>}<div className="form-grid"><Field label="이름"><input value={name} onChange={event => setName(event.target.value)} onBlur={() => { if (name !== account.name && name.trim()) void task.run(() => api(`/api/accounts/${account.id}`, 'PATCH', { name: name.trim() })); }} /></Field><Field label="사용 순서"><input type="number" value={priority} min={0} onChange={event => setPriority(Number(event.target.value))} onBlur={() => { if (priority !== account.priority) void task.run(() => api(`/api/accounts/${account.id}`, 'PATCH', { priority })); }} /></Field></div><Toggle label="자동 생성에 사용" checked={account.enabled} onChange={enabled => void task.run(() => api(`/api/accounts/${account.id}`, 'PATCH', { enabled }))} /><div className="button-row"><Button busy={task.busy} onClick={() => void task.run(() => api(`/api/accounts/${account.id}/check`, 'POST'))}><RefreshCw size={15} />연결 확인</Button><Button disabled={isActive || !account.enabled || (account.tier !== 3 && !(account.anlas && account.anlas > 0))} onClick={() => void task.run(() => api(`/api/accounts/${account.id}/activate`, 'POST'))}>현재 계정으로</Button><IconButton label={`${account.name} 계정 삭제`} onClick={() => void task.run(() => api(`/api/accounts/${account.id}`, 'DELETE'))}><Trash2 size={16} /></IconButton></div><ErrorNotice message={task.error} /></div>;
+  return <div className="account-row"><div className="account-heading"><div><strong>{account.name}</strong>{isActive && <span className="tag accent">현재 사용</span>}</div><span className={`status-dot ${account.status === 'ready' ? 'ready' : ''}`}>{statuses[account.status]}</span></div><div className="account-summary"><span>{account.tokenHint}</span><span>{account.tier === 3 ? 'Opus' : account.tier === null ? '구독 확인 전' : 'Opus 구독 필요'}</span><span>무료 잔량 {account.quota === null ? '확인 전' : `${account.quota}%`}</span><span>Anlas {account.anlas === null ? '—' : account.anlas.toLocaleString()}</span></div>{account.error && <p className="error-text">{account.error}</p>}<div className="form-grid"><Field label="이름"><input value={name} onChange={event => setName(event.target.value)} onBlur={event => { if (!deletingRef.current && !(event.relatedTarget as HTMLElement | null)?.closest(`[data-account-delete="${account.id}"]`) && name !== account.name && name.trim()) void task.run(() => api(`/api/accounts/${account.id}`, 'PATCH', { name: name.trim() })); }} /></Field><Field label="사용 순서"><input type="number" value={priority} min={0} max={999} step={1} onChange={event => setPriority(clampPriority(event.target.value, priority))} onBlur={event => { if (!deletingRef.current && !(event.relatedTarget as HTMLElement | null)?.closest(`[data-account-delete="${account.id}"]`) && priority !== account.priority) void task.run(() => api(`/api/accounts/${account.id}`, 'PATCH', { priority })); }} /></Field></div><Toggle label="자동 생성에 사용" checked={account.enabled} onChange={enabled => void task.run(() => api(`/api/accounts/${account.id}`, 'PATCH', { enabled }))} /><div className="button-row"><Button busy={task.busy} onClick={() => void task.run(() => api(`/api/accounts/${account.id}/check`, 'POST'))}><RefreshCw size={15} />연결 확인</Button><Button disabled={isActive || !account.enabled || (account.tier !== 3 && !(account.anlas && account.anlas > 0))} onClick={() => void task.run(() => api(`/api/accounts/${account.id}/activate`, 'POST'))}>현재 계정으로</Button><IconButton data-account-delete={account.id} label={`${account.name} 계정 삭제`} onClick={() => { deletingRef.current = true; void task.run(async () => { try { await api(`/api/accounts/${account.id}`, 'DELETE'); } finally { deletingRef.current = false; } }); }}><Trash2 size={16} /></IconButton></div><ErrorNotice message={task.error} /></div>;
 }
 
 interface IntegrationInfo { codexConfig: string; antigravityConfig: string; instructions: string; examplePrompt: string; }

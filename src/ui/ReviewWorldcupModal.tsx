@@ -103,15 +103,18 @@ export function ReviewWorldcupModal({ project, assets, initialRejectedIds, onSyn
 
   useEffect(() => {
     function onKey(event: globalThis.KeyboardEvent) {
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
       const target = event.target as HTMLElement | null;
-      if (target?.closest('input, textarea, select, button, a, summary')) return;
+      if (target?.closest('input, textarea, select, [contenteditable="true"]')) return;
+      const onInteractive = Boolean(target?.closest('button, a, summary'));
       if (event.key.toLowerCase() === 'z') {
         if (undoStack.length) { event.preventDefault(); undoLastDecision(); return; }
       }
       if (finished || !current) return;
       if (event.key === 'ArrowLeft') { event.preventDefault(); setIndex(i => Math.max(0, i - 1)); }
       else if (event.key === 'ArrowRight') { event.preventDefault(); setIndex(i => Math.min(items.length - 1, i + 1)); }
-      else if (event.key === ' ' || event.key === 'Enter' || event.key.toLowerCase() === 'o') { event.preventDefault(); decide(true); }
+      else if ((event.key === ' ' || event.key === 'Enter') && !onInteractive) { event.preventDefault(); decide(true); }
+      else if (event.key.toLowerCase() === 'o') { event.preventDefault(); decide(true); }
       else if (event.key === 'Backspace' || event.key.toLowerCase() === 'x') { event.preventDefault(); decide(false); }
     }
     window.addEventListener('keydown', onKey);
@@ -121,8 +124,10 @@ export function ReviewWorldcupModal({ project, assets, initialRejectedIds, onSyn
   async function regenerateRejected() {
     const ids = [...rejected];
     if (!ids.length) return;
-    onClose();
-    await onRequestGenerate({ projectIds: [project.id], presetIds: ids, force: true });
+    await task.run(async () => {
+      const ok = await onRequestGenerate({ projectIds: [project.id], presetIds: ids, force: true });
+      if (ok !== false) onClose();
+    });
   }
 
   if (!items.length) {

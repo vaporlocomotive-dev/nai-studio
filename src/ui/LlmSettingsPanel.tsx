@@ -221,7 +221,7 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
         checked={allowMcpAgentCall}
         disabled={task.busy}
         onChange={value => void task.run(async () => {
-          await api('/api/settings', 'POST', { ...state.settings, allowMcpAgentCall: value });
+          await api('/api/settings', 'POST', { allowMcpAgentCall: value });
         })}
       />
     </div>
@@ -244,7 +244,7 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
           variant="primary"
           busy={task.busy}
           onClick={() => void task.run(async () => {
-            await api('/api/settings', 'POST', { ...state.settings, agentSystemPrompt: topSystemPrompt });
+            await api('/api/settings', 'POST', { agentSystemPrompt: topSystemPrompt });
             setTopPromptSaved(true);
           })}
         >
@@ -398,7 +398,7 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
             type="number"
             min={0}
             max={2}
-            step={0.1}
+            step="any"
             aria-label="온도 직접 입력"
             className="llm-temp-input"
             placeholder="직접 입력"
@@ -412,16 +412,16 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
         <summary>고급 API 공식 파라미터 (Top-P · 최대 출력 토큰 · 패널티 · Gemini Safety 설정)</summary>
         <div className="risu-controls-grid">
           <Field label="Top-P (0 ~ 1)" hint="비워 두면 모델 기본값 사용">
-            <input type="number" min={0} max={1} step={0.05} placeholder="모델 기본" value={topP ?? ''} onChange={e => setTopP(e.target.value === '' ? null : Number(e.target.value))} />
+            <input type="number" min={0} max={1} step="any" placeholder="모델 기본" value={topP ?? ''} onChange={e => setTopP(e.target.value === '' ? null : Number(e.target.value))} />
           </Field>
           <Field label="최대 출력 토큰 (max_tokens)" hint="256 ~ 65536 · 비워 두면 기본값">
-            <input type="number" min={256} max={65536} step={256} placeholder="모델 기본" value={maxTokens ?? ''} onChange={e => setMaxTokens(e.target.value === '' ? null : Number(e.target.value))} />
+            <input type="number" min={256} max={65536} step={1} placeholder="모델 기본" value={maxTokens ?? ''} onChange={e => setMaxTokens(e.target.value === '' ? null : Number(e.target.value))} />
           </Field>
           <Field label="Frequency Penalty (-2 ~ 2)" hint="OpenAI 호환 API 표준">
-            <input type="number" min={-2} max={2} step={0.1} placeholder="모델 기본" value={frequencyPenalty ?? ''} onChange={e => setFrequencyPenalty(e.target.value === '' ? null : Number(e.target.value))} />
+            <input type="number" min={-2} max={2} step="any" placeholder="모델 기본" value={frequencyPenalty ?? ''} onChange={e => setFrequencyPenalty(e.target.value === '' ? null : Number(e.target.value))} />
           </Field>
           <Field label="Presence Penalty (-2 ~ 2)" hint="OpenAI 호환 API 표준">
-            <input type="number" min={-2} max={2} step={0.1} placeholder="모델 기본" value={presencePenalty ?? ''} onChange={e => setPresencePenalty(e.target.value === '' ? null : Number(e.target.value))} />
+            <input type="number" min={-2} max={2} step="any" placeholder="모델 기본" value={presencePenalty ?? ''} onChange={e => setPresencePenalty(e.target.value === '' ? null : Number(e.target.value))} />
           </Field>
           {provider === 'gemini' && (
             <Field label="Gemini 공식 Safety Settings 임계값" hint="Google Gemini API 공식 safetySettings 파라미터">

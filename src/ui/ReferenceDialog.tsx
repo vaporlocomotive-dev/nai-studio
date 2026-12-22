@@ -49,12 +49,13 @@ export function ReferenceAnlasConfirmDialog({ activeRefCount, busy, onConfirm, o
   </Dialog>;
 }
 
-export function ReferenceItemControls({ draft, model, asset, onChange, onRemove }: {
+export function ReferenceItemControls({ draft, model, asset, onChange, onRemove, disabled = false }: {
   draft: Reference;
   model: Model;
   asset?: Asset;
   onChange: (next: Reference) => void;
   onRemove: () => void;
+  disabled?: boolean;
 }) {
   const isV5 = model.startsWith('v5');
   const setMode = (mode: Reference['mode']) => onChange({
@@ -75,7 +76,7 @@ export function ReferenceItemControls({ draft, model, asset, onChange, onRemove 
     <div className="reference-card-body">
       <div className="reference-card-top">
         <Toggle label="참조 사용" checked={draft.enabled} onChange={enabled => onChange({ ...draft, enabled })} />
-        <IconButton label="참고 이미지 삭제" onClick={onRemove}><Trash2 size={15} /></IconButton>
+        <IconButton label="참고 이미지 삭제" disabled={disabled} onClick={onRemove}><Trash2 size={15} /></IconButton>
       </div>
       <Field label="참조 유형">
         <select value={draft.mode} onChange={e => setMode(e.target.value as Reference['mode'])}>
@@ -132,10 +133,16 @@ export function ReferenceDialog({ project, state, effectiveSettings, refresh, on
   const [pickerMode, setPickerMode] = useState<Reference['mode']>('character');
   const [drag, setDrag] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
+  const draftsRef = useRef<Reference[]>(drafts);
+  draftsRef.current = drafts;
   const task = useTask(refresh);
 
   useEffect(() => {
-    if (!dirty) setDrafts(project.references.map(r => ({ ...r })));
+    if (!dirty) {
+      const next = project.references.map(r => ({ ...r }));
+      draftsRef.current = next;
+      setDrafts(next);
+    }
   }, [project.revision, dirty]);
 
   const assetMap = useMemo(() => new Map(state.assets.map(a => [a.id, a])), [state.assets]);
@@ -166,18 +173,22 @@ export function ReferenceDialog({ project, state, effectiveSettings, refresh, on
   const isV5 = effectiveModel.startsWith('v5');
   const modelLabel = effectiveModel.replace('v', 'V').replace('-', ' ');
 
-  async function saveDrafts(nextDrafts = drafts) {
+  async function saveDrafts(nextDrafts = draftsRef.current) {
     await api(`/api/projects/${project.id}`, 'PATCH', { references: nextDrafts });
     setDirty(false);
   }
 
   function updateItem(index: number, next: Reference) {
-    setDrafts(current => current.map((item, i) => i === index ? next : item));
+    const updated = draftsRef.current.map((item, i) => i === index ? next : item);
+    draftsRef.current = updated;
+    setDrafts(updated);
     setDirty(true);
   }
 
   function removeItem(index: number) {
-    const next = drafts.filter((_, i) => i !== index);
+    if (task.busy) return;
+    const next = draftsRef.current.filter((_, i) => i !== index);
+    draftsRef.current = next;
     setDrafts(next);
     setDirty(true);
     void task.run(async () => {
@@ -191,8 +202,9 @@ export function ReferenceDialog({ project, state, effectiveSettings, refresh, on
     if (!files || !files.length) return;
     const list = Array.from(files);
     void task.run(async () => {
-      let currentRefs = [...drafts];
+      let currentRefs = [...draftsRef.current];
       const initialCount = currentRefs.length;
+      const createdIds: string[] = [];
       let skippedCount = 0;
       let uploadError: unknown = null;
       try {
@@ -202,6 +214,7 @@ export function ReferenceDialog({ project, state, effectiveSettings, refresh, on
           form.append('file', file);
           form.append('kind', 'reference');
           const created = await api<Asset>(`/api/projects/${project.id}/assets`, 'POST', form);
+          createdIds.push(created.id);
           const enabled = currentRefs.filter(r => r.enabled).length < 8;
           currentRefs = [...currentRefs, { assetId: created.id, enabled, strength: 1, fidelity: 1, mode: 'character' }];
         }
@@ -211,9 +224,11 @@ export function ReferenceDialog({ project, state, effectiveSettings, refresh, on
         if (currentRefs.length > initialCount) {
           try {
             await api(`/api/projects/${project.id}`, 'PATCH', { references: currentRefs });
+            draftsRef.current = currentRefs;
             setDrafts(currentRefs);
             setDirty(false);
           } catch (patchErr) {
+            await Promise.all(createdIds.map(aid => api(`/api/assets/${aid}`, 'DELETE').catch(() => {})));
             if (!uploadError) uploadError = patchErr;
           }
         }
@@ -325,6 +340,7 @@ export function ReferenceDialog({ project, state, effectiveSettings, refresh, on
               asset={assetMap.get(item.assetId)}
               onChange={next => updateItem(index, next)}
               onRemove={() => removeItem(index)}
+              disabled={task.busy}
             />
           ))}
         </div>
