@@ -681,6 +681,16 @@ test('restore hardening: secret stripping, llmAgent reset, builtin spoofing, blo
   assert.equal(mergeBody.theme, null);
   assert.equal(store.llmApiKey('smuggled-prof'), '');
 
+  // 2b. Malformed preset shapes (invalid emotion key or non-64-multiple dimensions) are rejected.
+  const invalidPresetBase = {
+    format: 'nyoru-studio-backup', version: 1, createdAt: ts, includesSecrets: false,
+    settings: DEFAULT_SETTINGS, styles: [], modules: [], risuPresets: [], llmProfiles: [], folders: [], assets: [], snapshots: [],
+  };
+  const badKeyZip = makeZip({ ...invalidPresetBase, projects: [{ ...proj, presets: [{ ...proj.presets[0]!, key: 'Bad:Key' }] }] });
+  assert.equal((await restoreZip(badKeyZip)).status, 400);
+  const badWidthZip = makeZip({ ...invalidPresetBase, projects: [{ ...proj, presets: [{ ...proj.presets[0]!, width: 100 }] }] });
+  assert.equal((await restoreZip(badWidthZip)).status, 400);
+
   // 3. Non-string risu block text is rejected by schema
   const badBlocksZip = makeZip({
     format: 'nyoru-studio-backup',
