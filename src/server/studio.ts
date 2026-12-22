@@ -853,7 +853,7 @@ export class Studio {
       for(const s of result.styles)styles.push(this.store.put('styles',{...s,id:id()}));
       return prepared.map(({spec,data,keyMap,presets})=>{
         const p=this.createProject(data);
-        if(presets?.length)p.presets=presets.map(item=>({...makePreset(item.key,item.label,item.prompt),...item}));
+        if(presets)p.presets=presets.map(item=>({...makePreset(item.key,item.label,item.prompt),...item}));
         if(spec.design&&typeof spec.design==='object'){
           const parsedDesign=characterDesignInputSchema.safeParse({
             concept:spec.design.concept,

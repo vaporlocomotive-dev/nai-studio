@@ -483,7 +483,7 @@ const folderBackupSchema = z.looseObject({
 
 const presetBackupSchema = z.looseObject({
   id: safeIdSchema,
-  key: z.string().trim().min(1).max(160),
+  key: z.string().trim().min(1).max(80).regex(/^[a-z][a-z0-9_\-]{0,79}$/, '감정 키는 소문자 영문으로 시작하고 영문·숫자·밑줄을 사용하세요.'),
   label: z.string().trim().min(1).max(160),
   prompt: safeShortText,
   negativePrompt: safeShortText.default(''),
@@ -495,8 +495,8 @@ const presetBackupSchema = z.looseObject({
   naturalLanguage: safeShortText.optional(),
   framing: safeShortText.optional(),
   background: safeShortText.optional(),
-  width: z.number().int().min(64).max(4096).nullable().optional(),
-  height: z.number().int().min(64).max(4096).nullable().optional(),
+  width: z.number().int().min(64).max(4096).multipleOf(64).nullable().optional(),
+  height: z.number().int().min(64).max(4096).multipleOf(64).nullable().optional(),
   seed: z.number().int().min(0).max(4294967295).nullable().optional(),
   detachCharacterDesign: z.boolean().optional(),
 });
@@ -1219,6 +1219,10 @@ export async function restoreStudioBackup(
       if (!wasPaused) studio.resume();
       throw err;
     }
+
+    // A merge restore only pauses the queue while files/SQLite are swapped; restore the previous running state.
+    // Replace restore intentionally leaves the queue paused (active jobs were cleared).
+    if (options.mode === 'merge' && !wasPaused) studio.resume();
 
     if (options.mode === 'replace') {
       studio.clearJobs({ scope: 'active' });
