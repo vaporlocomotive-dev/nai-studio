@@ -22,6 +22,7 @@ export interface ImportedImage {
 export interface ImportedProject {
   name: string; exportName?: string; sheet: string; characterTags?: string; characterNaturalLanguage?: string; negativeTags?: string;
   design?: CharacterDesign; presets?: ImportedPreset[]; images?: ImportedImage[]; references?: unknown[]; source?: string; raw?: unknown;
+  stylePresetIndex?: number;
 }
 export interface ImportResult { projects: ImportedProject[]; styles: Array<Omit<StylePreset, 'id'>>; warnings: string[]; skipRawArchive?: boolean }
 export interface ImportLimits { inputBytes: number; unpackedBytes: number; entries: number; projects: number; metadataBytes: number }
@@ -463,11 +464,22 @@ function importNyoruFolderArchive(files: Archive, result: ImportResult, source: 
   const charEntries = [...files.keys()].filter(name => /(?:^|\/)character\.json$/iu.test(name));
   if (!folderEntry && !charEntries.length) return false;
 
+  const styleIndexById = new Map<string, number>();
+  const addStyle = (value: unknown, styleSource: string) => {
+    const raw = object(value);
+    if (!raw) return;
+    const rawId = str(raw.id);
+    if (rawId && styleIndexById.has(rawId)) return;
+    const before = result.styles.length;
+    importNyoruStylePreset(raw, result, styleSource);
+    if (result.styles.length > before && rawId) styleIndexById.set(rawId, result.styles.length - 1);
+  };
   if (folderEntry) {
     try {
       const folderMeta = object(json(folderEntry));
+      for (const style of array(folderMeta?.stylePresets)) addStyle(style, `${source}/folder.json`);
       const style = object(folderMeta?.stylePreset);
-      if (style) importNyoruStylePreset(style, result, `${source}/folder.json`);
+      if (style) addStyle(style, `${source}/folder.json`);
     } catch (error) {
       warn(result, `folder.json: ${(error as Error).message}`);
     }
@@ -526,6 +538,8 @@ function importNyoruFolderArchive(files: Archive, result: ImportResult, source: 
         }
       }
 
+      const stylePresetId = str(p.stylePresetId);
+      const stylePresetIndex = stylePresetId ? styleIndexById.get(stylePresetId) : undefined;
       pushProject(result, {
         name: str(p.name),
         exportName: str(p.exportName) || str(p.name),
@@ -536,6 +550,7 @@ function importNyoruFolderArchive(files: Archive, result: ImportResult, source: 
         ...(object(p.design) ? { design: object(p.design) as unknown as CharacterDesign } : {}),
         presets,
         images,
+        ...(stylePresetIndex !== undefined ? { stylePresetIndex } : {}),
         source: `${source}/${entry}`,
       });
     } catch (error) {

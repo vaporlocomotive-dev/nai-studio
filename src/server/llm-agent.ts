@@ -1169,9 +1169,21 @@ export class LlmAgentManager {
 
   clearRuns(studio: Studio) {
     const runningIds: string[] = [];
+    const removedIds = new Set<string>();
     for (const [idKey, entry] of this.runs.entries()) {
       if (entry.state.status === 'running') runningIds.push(idKey);
-      else this.runs.delete(idKey);
+      else { removedIds.add(idKey); this.runs.delete(idKey); }
+    }
+    const keep = new Set(runningIds);
+    for (const saved of studio.store.listLlmRuns(1000)) {
+      if (!keep.has(saved.id)) removedIds.add(saved.id);
+    }
+    for (const removedId of removedIds) {
+      this.deletedRunIds.add(removedId);
+      if (this.deletedRunIds.size > 200) {
+        const oldest = this.deletedRunIds.values().next().value;
+        if (oldest) this.deletedRunIds.delete(oldest);
+      }
     }
     studio.store.clearLlmRuns(runningIds);
     return { ok: true as const, keptRunning: runningIds.length };
@@ -1400,6 +1412,7 @@ export class LlmAgentManager {
       );
 
       let finalReply = '';
+      let lastTurnText = '';
       let lastFinishReason: string | undefined;
       let nudgedAfterEmpty = false;
       let executedAnyTool = false;
@@ -1418,7 +1431,8 @@ export class LlmAgentManager {
         state.usage.totalTokens += res.usage.totalTokens;
         messages.push(res.rawAssistantMessage);
 
-        if (res.text.trim()) finalReply = res.text.trim();
+        lastTurnText = res.text.trim();
+        if (lastTurnText) finalReply = lastTurnText;
         if (!res.toolCalls.length) {
           if (isAbnormalFinishReason(res.finishReason)) {
             this.pushStep(state, { kind: 'error', summary: `모델 응답 중단 (finish_reason: ${res.finishReason})` });
@@ -1468,13 +1482,15 @@ export class LlmAgentManager {
       if (signal.aborted) {
         state.status = 'cancelled';
       } else {
-        const replyText = finalReply || (isAbnormalFinishReason(lastFinishReason)
-          ? `모델이 응답을 중단했습니다 (사유: ${lastFinishReason}).`
-          : '모델이 추가 텍스트 응답 없이 종료했습니다.');
+        const abnormal = isAbnormalFinishReason(lastFinishReason);
+        const stopMessage = `모델이 응답을 중단했습니다 (사유: ${lastFinishReason}).`;
+        const replyText = abnormal
+          ? (lastTurnText || stopMessage)
+          : (finalReply || '모델이 추가 텍스트 응답 없이 종료했습니다.');
         state.reply = replyText;
         state.messages = [...(state.messages ?? []), { role: 'assistant', content: replyText, at: now() }];
-        state.status = isAbnormalFinishReason(lastFinishReason) && !finalReply ? 'failed' : 'completed';
-        if (state.status === 'failed') state.error = replyText;
+        state.status = abnormal ? 'failed' : 'completed';
+        if (state.status === 'failed') state.error = stopMessage;
         this.pushStep(state, { kind: state.status === 'failed' ? 'error' : 'assistant', summary: replyText.slice(0, 140) });
       }
     } catch (error) {
@@ -1677,13 +1693,13 @@ export class LlmAgentManager {
       state.usage.totalTokens += res.usage.totalTokens;
       messages.push(res.rawAssistantMessage);
 
-      if (res.text.trim()) finalReply = res.text.trim();
+      const turnText = res.text.trim();
+      if (turnText) finalReply = turnText;
       if (!res.toolCalls.length) {
         if (isAbnormalFinishReason(res.finishReason)) {
           const msg = `모델이 응답을 중단했습니다 (사유: ${res.finishReason}).`;
           this.pushStep(state, { kind: 'error', projectId: project.id, projectName: project.name, summary: `모델 응답 중단 (finish_reason: ${res.finishReason})` });
-          if (!finalReply) throw new Error(msg);
-          return finalReply;
+          throw new Error(msg);
         }
         this.pushStep(state, { kind: 'assistant', projectId: project.id, projectName: project.name, summary: finalReply || '응답을 마쳤어요.' });
         return finalReply;

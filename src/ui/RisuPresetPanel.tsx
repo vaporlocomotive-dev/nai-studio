@@ -39,7 +39,18 @@ export function RisuPresetPanel({ compact = false, locked = false, onChanged }: 
   selectedIdRef.current = selectedId;
   const savedVarsRef = useRef(new Map<string, Record<string, string>>());
   const updateSeqByKey = useRef(new Map<string, number>());
+  const pendingTextRef = useRef(new Map<string, { presetId: string; varKey: string; value: string }>());
   const task = useTask();
+
+  useEffect(() => () => {
+    for (const pending of pendingTextRef.current.values()) {
+      const prevSaved = savedVarsRef.current.get(pending.presetId)?.[pending.varKey] ?? '';
+      if (pending.value !== prevSaved) {
+        void api(`/api/llm/risu-presets/${pending.presetId}`, 'PATCH', { variables: { [pending.varKey]: pending.value } }).catch(() => {});
+      }
+    }
+    pendingTextRef.current.clear();
+  }, []);
 
   const loadPresets = async (preferId?: string) => {
     try {
@@ -237,8 +248,13 @@ export function RisuPresetPanel({ compact = false, locked = false, onChanged }: 
                       <Field key={ctrl.key} label={ctrl.label}>
                         <input
                           value={curVal}
-                          onChange={event => setPresets(prev => prev.map(p => p.id === selected.id ? { ...p, variables: { ...p.variables, [varKey]: event.target.value } } : p))}
+                          onChange={event => {
+                            const value = event.target.value;
+                            pendingTextRef.current.set(`${selected.id}:${varKey}`, { presetId: selected.id, varKey, value });
+                            setPresets(prev => prev.map(p => p.id === selected.id ? { ...p, variables: { ...p.variables, [varKey]: value } } : p));
+                          }}
                           onBlur={event => {
+                            pendingTextRef.current.delete(`${selected.id}:${varKey}`);
                             const prevSaved = savedVarsRef.current.get(selected.id)?.[varKey] ?? '';
                             if (event.target.value !== prevSaved) void updateVariable(varKey, event.target.value);
                           }}

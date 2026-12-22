@@ -49,13 +49,14 @@ export function ReferenceAnlasConfirmDialog({ activeRefCount, busy, onConfirm, o
   </Dialog>;
 }
 
-export function ReferenceItemControls({ draft, model, asset, onChange, onRemove, disabled = false }: {
+export function ReferenceItemControls({ draft, model, asset, onChange, onRemove, disabled = false, canEnable = true }: {
   draft: Reference;
   model: Model;
   asset?: Asset;
   onChange: (next: Reference) => void;
   onRemove: () => void;
   disabled?: boolean;
+  canEnable?: boolean;
 }) {
   const isV5 = model.startsWith('v5');
   const setMode = (mode: Reference['mode']) => onChange({
@@ -75,11 +76,11 @@ export function ReferenceItemControls({ draft, model, asset, onChange, onRemove,
     </div>
     <div className="reference-card-body">
       <div className="reference-card-top">
-        <Toggle label="참조 사용" checked={draft.enabled} onChange={enabled => onChange({ ...draft, enabled })} />
+        <Toggle label="참조 사용" checked={draft.enabled} disabled={disabled || (!draft.enabled && !canEnable)} onChange={enabled => onChange({ ...draft, enabled })} />
         <IconButton label="참고 이미지 삭제" disabled={disabled} onClick={onRemove}><Trash2 size={15} /></IconButton>
       </div>
       <Field label="참조 유형">
-        <select value={draft.mode} onChange={e => setMode(e.target.value as Reference['mode'])}>
+        <select value={draft.mode} disabled={disabled} onChange={e => setMode(e.target.value as Reference['mode'])}>
           <option value="character">캐릭터 (Character)</option>
           <option value="style">화풍 (Style)</option>
           <option value="character&style">캐릭터 + 화풍 (Character &amp; Style)</option>
@@ -89,8 +90,8 @@ export function ReferenceItemControls({ draft, model, asset, onChange, onRemove,
       {isV5 ? <>
         <Field label={`강도 (0 ~ 5 · 현재 ${draft.strength})`} hint="기본 1이 중간점이에요. 화풍이나 의상이 약하면 1.5 ~ 3 이상으로 높여 보세요.">
           <div className="ref-slider-row">
-            <input type="range" min={0} max={5} step={0.05} value={Math.min(5, Math.max(0, draft.strength))} onChange={e => onChange({ ...draft, strength: Math.min(5, Math.max(0, Number(e.target.value))) })} />
-            <input type="number" min={0} max={5} step={0.05} value={draft.strength} onChange={e => onChange({ ...draft, strength: Math.min(5, Math.max(0, Number(e.target.value))) })} />
+            <input type="range" min={0} max={5} step={0.05} disabled={disabled} value={Math.min(5, Math.max(0, draft.strength))} onChange={e => onChange({ ...draft, strength: Math.min(5, Math.max(0, Number(e.target.value))) })} />
+            <input type="number" min={0} max={5} step={0.05} disabled={disabled} value={draft.strength} onChange={e => onChange({ ...draft, strength: Math.min(5, Math.max(0, Number(e.target.value))) })} />
           </div>
         </Field>
         {(draft.mode === 'character' || draft.mode === 'character&style') && (
@@ -98,16 +99,17 @@ export function ReferenceItemControls({ draft, model, asset, onChange, onRemove,
             label="같은 의상 유지 (Prefer same outfit · V5)"
             hint={draft.mode === 'character&style' ? '기본 켜짐 · 끄면 화풍과 외형만 가져오고 의상은 프롬프트대로 바꿔요.' : '기본 꺼짐 · 켜면 참고 그림의 의상까지 함께 유지해요.'}
             checked={draft.preferSameOutfit ?? (draft.mode === 'character&style')}
+            disabled={disabled}
             onChange={preferSameOutfit => onChange({ ...draft, preferSameOutfit })}
           />
         )}
       </> : <>
         <div className="form-grid compact">
           <Field label="강도 (0 ~ 1)">
-            <input type="number" min={0} max={1} step={0.05} value={draft.strength} onChange={e => onChange({ ...draft, strength: Math.min(1, Math.max(0, Number(e.target.value))) })} />
+            <input type="number" min={0} max={1} step={0.05} disabled={disabled} value={draft.strength} onChange={e => onChange({ ...draft, strength: Math.min(1, Math.max(0, Number(e.target.value))) })} />
           </Field>
           <Field label="충실도 (0 ~ 1)">
-            <input type="number" min={0} max={1} step={0.05} value={draft.fidelity} onChange={e => onChange({ ...draft, fidelity: Math.min(1, Math.max(0, Number(e.target.value))) })} />
+            <input type="number" min={0} max={1} step={0.05} disabled={disabled} value={draft.fidelity} onChange={e => onChange({ ...draft, fidelity: Math.min(1, Math.max(0, Number(e.target.value))) })} />
           </Field>
         </div>
         {(draft.mode === 'outfit' || draft.strength > 1) && (
@@ -174,8 +176,10 @@ export function ReferenceDialog({ project, state, effectiveSettings, refresh, on
   const modelLabel = effectiveModel.replace('v', 'V').replace('-', ' ');
 
   async function saveDrafts(nextDrafts = draftsRef.current) {
-    await api(`/api/projects/${project.id}`, 'PATCH', { references: nextDrafts });
-    setDirty(false);
+    if (nextDrafts.filter(r => r.enabled).length > 8) throw new Error('동시에 사용할 수 있는 참고 이미지는 최대 8장입니다.');
+    const submitted = nextDrafts;
+    await api(`/api/projects/${project.id}`, 'PATCH', { references: submitted });
+    if (draftsRef.current === submitted) setDirty(false);
   }
 
   function updateItem(index: number, next: Reference) {
@@ -194,42 +198,49 @@ export function ReferenceDialog({ project, state, effectiveSettings, refresh, on
     void task.run(async () => {
       await api(`/api/projects/${project.id}`, 'PATCH', { references: next });
       await refresh();
-      setDirty(false);
+      if (draftsRef.current === next) setDirty(false);
     });
   }
 
   function uploadFiles(files: FileList | null) {
-    if (!files || !files.length) return;
+    if (!files || !files.length || task.busy) return;
     const list = Array.from(files);
     void task.run(async () => {
-      let currentRefs = [...draftsRef.current];
-      const initialCount = currentRefs.length;
-      const createdIds: string[] = [];
+      const createdRefs: Reference[] = [];
       let skippedCount = 0;
       let uploadError: unknown = null;
       try {
         for (const file of list) {
-          if (currentRefs.length >= 16) { skippedCount++; continue; }
+          if (draftsRef.current.length + createdRefs.length >= 16) { skippedCount++; continue; }
           const form = new FormData();
           form.append('file', file);
           form.append('kind', 'reference');
           const created = await api<Asset>(`/api/projects/${project.id}/assets`, 'POST', form);
-          createdIds.push(created.id);
-          const enabled = currentRefs.filter(r => r.enabled).length < 8;
-          currentRefs = [...currentRefs, { assetId: created.id, enabled, strength: 1, fidelity: 1, mode: 'character' }];
+          const enabled = draftsRef.current.filter(r => r.enabled).length + createdRefs.filter(r => r.enabled).length < 8;
+          createdRefs.push({ assetId: created.id, enabled, strength: 1, fidelity: 1, mode: 'character' });
         }
       } catch (err) {
         uploadError = err;
       } finally {
-        if (currentRefs.length > initialCount) {
-          try {
-            await api(`/api/projects/${project.id}`, 'PATCH', { references: currentRefs });
-            draftsRef.current = currentRefs;
-            setDrafts(currentRefs);
-            setDirty(false);
-          } catch (patchErr) {
-            await Promise.all(createdIds.map(aid => api(`/api/assets/${aid}`, 'DELETE').catch(() => {})));
-            if (!uploadError) uploadError = patchErr;
+        if (createdRefs.length > 0) {
+          const base = draftsRef.current;
+          const accepted = createdRefs.slice(0, Math.max(0, 16 - base.length));
+          const overflow = createdRefs.slice(accepted.length);
+          if (overflow.length > 0) {
+            skippedCount += overflow.length;
+            await Promise.all(overflow.map(item => api(`/api/assets/${item.assetId}`, 'DELETE').catch(() => {})));
+          }
+          if (accepted.length > 0) {
+            const merged = [...base, ...accepted];
+            try {
+              await api(`/api/projects/${project.id}`, 'PATCH', { references: merged });
+              draftsRef.current = merged;
+              setDrafts(merged);
+              setDirty(false);
+            } catch (patchErr) {
+              await Promise.all(accepted.map(item => api(`/api/assets/${item.assetId}`, 'DELETE').catch(() => {})));
+              if (!uploadError) uploadError = patchErr;
+            }
           }
         }
       }
@@ -242,7 +253,7 @@ export function ReferenceDialog({ project, state, effectiveSettings, refresh, on
 
   function addFromExistingAsset(assetId: string) {
     void task.run(async () => {
-      if (dirty) await api(`/api/projects/${project.id}`, 'PATCH', { references: drafts });
+      if (dirty) await api(`/api/projects/${project.id}`, 'PATCH', { references: draftsRef.current });
       const res = await api<{ project: Project }>(`/api/projects/${project.id}/references/from-assets`, 'POST', { assetIds: [assetId], mode: !isV5 && pickerMode === 'outfit' ? 'character' : pickerMode });
       setDrafts(res.project.references.map(r => ({ ...r })));
       setDirty(false);
@@ -319,7 +330,7 @@ export function ReferenceDialog({ project, state, effectiveSettings, refresh, on
           onClick={() => fileInput.current?.click()}
           onDragOver={e => { e.preventDefault(); setDrag(true); }}
           onDragLeave={() => setDrag(false)}
-          onDrop={e => { e.preventDefault(); setDrag(false); uploadFiles(e.dataTransfer.files); }}
+          onDrop={e => { e.preventDefault(); setDrag(false); if (!task.busy) uploadFiles(e.dataTransfer.files); }}
         >
           <ImagePlus size={30} />
           <strong>참고할 캐릭터·화풍·의상 이미지를 놓거나 선택하세요</strong>
@@ -330,7 +341,7 @@ export function ReferenceDialog({ project, state, effectiveSettings, refresh, on
           className={`reference-card-list ${drag ? 'dragging' : ''}`}
           onDragOver={e => { e.preventDefault(); setDrag(true); }}
           onDragLeave={() => setDrag(false)}
-          onDrop={e => { e.preventDefault(); setDrag(false); uploadFiles(e.dataTransfer.files); }}
+          onDrop={e => { e.preventDefault(); setDrag(false); if (!task.busy) uploadFiles(e.dataTransfer.files); }}
         >
           {drafts.map((item, index) => (
             <ReferenceItemControls
@@ -341,6 +352,7 @@ export function ReferenceDialog({ project, state, effectiveSettings, refresh, on
               onChange={next => updateItem(index, next)}
               onRemove={() => removeItem(index)}
               disabled={task.busy}
+              canEnable={item.enabled || activeCount < 8}
             />
           ))}
         </div>

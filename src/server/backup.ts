@@ -803,6 +803,7 @@ export async function restoreStudioBackup(
     // Reject duplicate asset IDs or duplicate archivePath references to prevent amplification DoS.
     const seenAssetIds = new Set<string>();
     const seenArchivePaths = new Set<string>();
+    const manifestProjectIds = new Set(manifest.projects.map(project => project.id));
     for (const item of manifest.assets) {
       if (seenAssetIds.has(item.id)) {
         throw new StudioError(`백업 매니페스트에 중복된 이미지 ID가 있습니다: ${item.id}`);
@@ -813,6 +814,9 @@ export async function restoreStudioBackup(
         throw new StudioError(`백업 매니페스트에 중복된 이미지 경로가 있습니다: ${item.archivePath}`);
       }
       seenArchivePaths.add(normArchive);
+      if (!manifestProjectIds.has(item.projectId)) {
+        throw new StudioError(`백업 매니페스트에 존재하지 않는 캐릭터의 이미지가 있습니다: ${item.id}`);
+      }
     }
 
     // Re-check LLM profile URLs against the actual runtime server port when supplied.
@@ -863,6 +867,11 @@ export async function restoreStudioBackup(
       }
       if (!['png', 'webp', 'jpeg'].includes(meta.format ?? '') || (meta.pages ?? 1) !== 1 || !meta.width || !meta.height) {
         throw new StudioError(`지원하지 않는 이미지 형식입니다: ${item.filename}`);
+      }
+      try {
+        await sharp(bytes, { limitInputPixels: 40_000_000, failOn: 'error' }).stats();
+      } catch {
+        throw new StudioError(`백업된 이미지 파일이 손상되었습니다: ${item.filename}`);
       }
       const ext = meta.format === 'jpeg' ? '.jpg' : `.${meta.format}`;
       const stagePath = resolveInsideDir(stageDir, `${finalId}${ext}`);

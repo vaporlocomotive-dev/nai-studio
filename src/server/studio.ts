@@ -719,7 +719,7 @@ export class Studio {
       // Each queued request keeps its start-of-batch settings; manual changes are never silently overwritten.
       if (project.revision!==job.projectRevision || preset.revision!==job.presetRevision) { this.store.put('jobs',{...job,status:'failed',error:'예약 후 설정이 수정되었습니다. 최신 설정으로 직접 재생성하세요.',completedAt:now()}); return; }
       const account = await this.chooseAccount(job);
-      if (this.store.get<Job>('jobs',job.id)?.status !== 'queued') return;
+      if (this.closed || this.store.get<Job>('jobs',job.id)?.status !== 'queued') return;
       if (!account) { this.store.put('jobs',{...job,status:'waiting',error:'사용 가능한 Opus 계정 또는 할당량이 없습니다. 계정을 확인한 뒤 재개하세요.'}); this.store.paused=true; return; }
       let refs: Array<{ data: Buffer; strength: number; fidelity: number; mode: Reference['mode']; preferSameOutfit?: boolean }>;
       try {
@@ -729,7 +729,19 @@ export class Studio {
         this.store.pruneTerminalJobs(500);
         return;
       }
-      if (this.store.paused || this.store.get<Job>('jobs',job.id)?.status !== 'queued') return;
+      if (this.closed || this.store.paused || this.store.get<Job>('jobs',job.id)?.status !== 'queued') return;
+      const freshProject = this.store.get<Project>('projects', job.projectId);
+      const freshPreset = freshProject?.presets.find(p => p.id === job.presetId);
+      if (!freshProject || !freshPreset || !freshPreset.enabled || freshPreset.suppressed) {
+        const current = this.store.get<Job>('jobs', job.id);
+        if (current?.status === 'queued') this.store.put('jobs', { ...current, status: 'cancelled', completedAt: now() });
+        return;
+      }
+      if (freshProject.revision !== job.projectRevision || freshPreset.revision !== job.presetRevision) {
+        const current = this.store.get<Job>('jobs', job.id);
+        if (current?.status === 'queued') this.store.put('jobs', { ...current, status: 'failed', error: '예약 후 설정이 수정되었습니다. 최신 설정으로 직접 재생성하세요.', completedAt: now() });
+        return;
+      }
       this.abort=new AbortController();
       this.store.put('jobs',{...job,status:'running',startedAt:now(),accountId:account.id});
       calledProvider = true;
@@ -777,6 +789,7 @@ export class Studio {
     const meta=await sharp(buffer,{limitInputPixels:40000000}).metadata();
     if(!['png','webp','jpeg'].includes(meta.format??'')||!meta.width||!meta.height||meta.width*meta.height>40000000)throw new StudioError('PNG, WebP, JPEG 이미지만 사용할 수 있습니다.');
     if((meta.pages??1)!==1)throw new StudioError('단일 정지 이미지(PNG, WebP, JPEG)만 사용할 수 있습니다.');
+    try { await sharp(buffer,{limitInputPixels:40000000,failOn:'error'}).stats(); } catch { throw new StudioError('이미지 파일이 손상되었거나 지원하지 않는 형식입니다.'); }
     const assetId=id(),ext=meta.format==='jpeg'?'.jpg':'.'+meta.format;
     const safeFilename=(filename.replaceAll('\\','/').replace(/[\x00-\x1f]/gu,'').split('/').pop()||'').slice(0,255)||`image${ext}`;
     const diskPath=resolveInsideDir(this.store.assetsDir,assetId+ext);
@@ -848,11 +861,13 @@ export class Studio {
     // Recheck after IO, then create all metadata without yielding. Deleting the folder later
     // safely moves every imported character to unfiled; no stale local copy restores it.
     let created: { p: Project; spec: (typeof prepared)[number]['spec']; keyMap: Map<string,string> }[];
+    const createdStyleIds: string[] = [];
     try{created=this.store.transaction(()=>{
       if(destination)this.folder(destination);
-      for(const s of result.styles)styles.push(this.store.put('styles',{...s,id:id()}));
+      for(const s of result.styles){const createdStyle=this.store.put('styles',{...s,id:id()});styles.push(createdStyle);createdStyleIds.push(createdStyle.id);}
       return prepared.map(({spec,data,keyMap,presets})=>{
         const p=this.createProject(data);
+        if(spec.stylePresetIndex!==undefined&&createdStyleIds[spec.stylePresetIndex])p.stylePresetId=createdStyleIds[spec.stylePresetIndex];
         if(presets)p.presets=presets.map(item=>({...makePreset(item.key,item.label,item.prompt),...item}));
         if(spec.design&&typeof spec.design==='object'){
           const parsedDesign=characterDesignInputSchema.safeParse({
@@ -946,10 +961,18 @@ export class Studio {
     };
     const appliedStyle = folder?.stylePresetId ? this.store.get<StylePreset>('styles', folder.stylePresetId) ?? null : null;
     const safeStyle = appliedStyle ? (({ raw: _, ...rest }) => rest)(appliedStyle) : null;
+    const styleIds = new Set<string>();
+    if (folder?.stylePresetId) styleIds.add(folder.stylePresetId);
+    for (const p of projects) if (p.stylePresetId) styleIds.add(p.stylePresetId);
+    const stylePresets = [...styleIds]
+      .map(styleId => this.store.get<StylePreset>('styles', styleId))
+      .filter((style): style is StylePreset => Boolean(style))
+      .map(({ raw: _, ...rest }) => rest);
     addEntry('folder.json', Buffer.from(JSON.stringify({
       exportedAt: now(),
       folder: folder ?? { id: null, name: folderName },
       stylePreset: safeStyle,
+      stylePresets,
       characterCount: projects.length,
     }, null, 2), 'utf8'));
     const usedDirNames = new Set<string>();

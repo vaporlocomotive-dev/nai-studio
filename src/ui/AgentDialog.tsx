@@ -198,7 +198,7 @@ export function AgentDialog({
           ...tuning,
         });
       }
-      setChatInput('');
+      setChatInput(current => current.trim() === text ? '' : current);
       setActiveRun(next);
       setRecentRuns(prev => [next, ...prev.filter(r => r.id !== next.id)].slice(0, 15));
     });
