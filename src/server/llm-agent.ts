@@ -326,6 +326,27 @@ export function cleanGeminiSchema(node: unknown, inPropertiesMap = false): unkno
     }
     return propsOut;
   }
+  const unionKey = Array.isArray(src.anyOf) ? 'anyOf' : Array.isArray(src.oneOf) ? 'oneOf' : null;
+  if (unionKey) {
+    const branches = src[unionKey] as unknown[];
+    const isNullBranch = (branch: unknown): boolean => {
+      if (!branch || typeof branch !== 'object' || Array.isArray(branch)) return false;
+      const type = (branch as Record<string, unknown>).type;
+      return type === 'null' || (Array.isArray(type) && type.length === 1 && type[0] === 'null');
+    };
+    const nonNullBranches = branches.filter(branch => !isNullBranch(branch));
+    if (branches.some(isNullBranch) && nonNullBranches.length === 1 && nonNullBranches[0] && typeof nonNullBranches[0] === 'object' && !Array.isArray(nonNullBranches[0])) {
+      const cleanedBranch = cleanGeminiSchema(nonNullBranches[0], false);
+      const branchOut = cleanedBranch && typeof cleanedBranch === 'object' && !Array.isArray(cleanedBranch)
+        ? cleanedBranch as Record<string, unknown>
+        : {};
+      const siblings = cleanGeminiSchema(
+        Object.fromEntries(Object.entries(src).filter(([k]) => k !== 'anyOf' && k !== 'oneOf')),
+        false,
+      ) as Record<string, unknown>;
+      return { ...siblings, ...branchOut, nullable: true };
+    }
+  }
   const out: Record<string, unknown> = {};
   const isInteger = src.type === 'integer' || (Array.isArray(src.type) && src.type.includes('integer'));
   for (const [k, v] of Object.entries(src)) {
@@ -348,12 +369,16 @@ export function cleanGeminiSchema(node: unknown, inPropertiesMap = false): unkno
     }
     if (k === 'type' && Array.isArray(v)) {
       const nonNull = v.find(t => t !== 'null') ?? 'string';
-      out.type = String(nonNull).toUpperCase();
+      if (String(nonNull).toLowerCase() !== 'null') out.type = String(nonNull).toUpperCase();
       if (v.includes('null')) out.nullable = true;
       continue;
     }
     if (k === 'type' && typeof v === 'string') {
-      out.type = v.toUpperCase();
+      if (v.toLowerCase() === 'null') {
+        out.nullable = true;
+      } else {
+        out.type = v.toUpperCase();
+      }
       continue;
     }
     out[k] = cleanGeminiSchema(v, false);
@@ -424,6 +449,16 @@ function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
+function appendEndpointPath(baseUrl: string, suffix: string, alreadyEndsWith?: string): string {
+  const u = new URL(baseUrl);
+  let pathname = u.pathname.replace(/\/+$/, '');
+  if (!alreadyEndsWith || !pathname.endsWith(alreadyEndsWith)) {
+    pathname = `${pathname}${suffix}`;
+  }
+  u.pathname = pathname;
+  return u.toString();
+}
+
 async function callProviderTurn(
   provider: LlmProviderKind,
   baseUrl: string,
@@ -439,7 +474,6 @@ async function callProviderTurn(
   assertSafeLlmBaseUrl(baseUrl, selfPort);
   const timeoutMs = tuning.serviceTier === 'flex' ? 300_000 : 120_000;
   const timeoutSignal = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
-  const root = baseUrl.trim().replace(/\/+$/, '');
   const temp = tuning.temperature !== undefined && tuning.temperature !== null ? tuning.temperature : undefined;
   const topP = tuning.topP !== undefined && tuning.topP !== null ? tuning.topP : undefined;
   const maxTokens = tuning.maxTokens !== undefined && tuning.maxTokens !== null ? tuning.maxTokens : undefined;
@@ -449,7 +483,7 @@ async function callProviderTurn(
   const safetyThreshold = tuning.geminiSafetyThreshold && tuning.geminiSafetyThreshold !== 'default' ? tuning.geminiSafetyThreshold : undefined;
 
   if (provider === 'openai-compatible') {
-    const endpoint = root.endsWith('/chat/completions') ? root : `${root}/chat/completions`;
+    const endpoint = appendEndpointPath(baseUrl, '/chat/completions', '/chat/completions');
     const body: Record<string, unknown> = {
       model,
       messages: [{ role: 'system', content: systemPrompt }, ...messages],
@@ -489,15 +523,28 @@ async function callProviderTurn(
     const text = typeof msg.content === 'string'
       ? msg.content
       : Array.isArray(msg.content) ? msg.content.map(p => p?.text ?? '').join('') : '';
-    const toolCalls: ProviderToolCall[] = (msg.tool_calls ?? []).map((tc, i) => {
-      const parsed = safeJsonParse(tc.function?.arguments);
+    const normalizedToolCalls = (msg.tool_calls ?? [])
+      .filter(tc => Boolean(tc.function?.name))
+      .map((tc, i) => {
+        const rawArgs = tc.function?.arguments;
+        return {
+          id: tc.id || `call_${i}_${Date.now()}`,
+          type: 'function' as const,
+          function: {
+            name: tc.function?.name ?? '',
+            arguments: typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs ?? {}),
+          },
+        };
+      });
+    const toolCalls: ProviderToolCall[] = normalizedToolCalls.map(tc => {
+      const parsed = safeJsonParse(tc.function.arguments);
       return {
-        id: tc.id || `call_${i}_${Date.now()}`,
-        name: tc.function?.name || '',
+        id: tc.id,
+        name: tc.function.name,
         args: parsed.args,
         ...(parsed.parseError ? { parseError: parsed.parseError } : {}),
       };
-    }).filter(tc => tc.name);
+    });
     const inputTokens = json.usage?.prompt_tokens ?? 0;
     const outputTokens = json.usage?.completion_tokens ?? 0;
     const totalTokens = json.usage?.total_tokens ?? (inputTokens + outputTokens);
@@ -506,22 +553,24 @@ async function callProviderTurn(
       toolCalls,
       finishReason: choice?.finish_reason,
       usage: { inputTokens, outputTokens, totalTokens },
-      rawAssistantMessage: { role: 'assistant', content: text || null, ...(msg.tool_calls?.length ? { tool_calls: msg.tool_calls } : {}) },
+      rawAssistantMessage: { role: 'assistant', content: text || null, ...(normalizedToolCalls.length ? { tool_calls: normalizedToolCalls } : {}) },
     };
   }
 
   if (provider === 'gemini') {
     const cleanModel = model.trim().replace(/^models\//i, '');
-    const endpoint = `${root}/models/${encodeURIComponent(cleanModel)}:generateContent`;
+    const endpoint = appendEndpointPath(baseUrl, `/models/${encodeURIComponent(cleanModel)}:generateContent`);
+    const rawThinkingBudget = effort === 'low' ? 1024 : effort === 'medium' ? 4096 : effort === 'high' ? 16384 : 0;
+    const thinkingConfig = effort === 'none'
+      ? { thinkingBudget: 0 }
+      : effort && maxTokens !== undefined
+        ? (maxTokens <= 1 ? undefined : { thinkingBudget: Math.min(rawThinkingBudget, maxTokens - 1) })
+        : effort ? { thinkingBudget: rawThinkingBudget } : undefined;
     const generationConfig: Record<string, unknown> = {
       ...(temp !== undefined ? { temperature: temp } : {}),
       ...(topP !== undefined ? { topP } : {}),
       ...(maxTokens !== undefined ? { maxOutputTokens: maxTokens } : {}),
-      ...(effort ? {
-        thinkingConfig: {
-          thinkingBudget: effort === 'none' ? 0 : effort === 'low' ? 1024 : effort === 'medium' ? 4096 : 16384,
-        },
-      } : {}),
+      ...(thinkingConfig ? { thinkingConfig } : {}),
     };
     const safetySettings = safetyThreshold
       ? [
@@ -590,7 +639,7 @@ async function callProviderTurn(
   }
 
   // anthropic
-  const endpoint = root.endsWith('/messages') ? root : `${root}/messages`;
+  const endpoint = appendEndpointPath(baseUrl, '/messages', '/messages');
   const resolvedMaxTokens = maxTokens ?? 8192;
   const useClaudeThinking = Boolean(effort && effort !== 'none' && resolvedMaxTokens > 1);
   const body: Record<string, unknown> = {
@@ -1040,6 +1089,19 @@ export class LlmAgentManager {
     this.selfPort = options.selfPort;
   }
 
+  private pruneMemoryRuns(keepId?: string) {
+    while (this.runs.size > 30) {
+      let removed = false;
+      for (const [runId, entry] of this.runs.entries()) {
+        if (runId === keepId || entry.state.status === 'running') continue;
+        this.runs.delete(runId);
+        removed = true;
+        break;
+      }
+      if (!removed) break;
+    }
+  }
+
   private updateResumable(state: LlmRunState) {
     state.completedProjects = state.completedProjectIds.length;
     state.failedProjects = state.failedProjectIds.length;
@@ -1211,6 +1273,7 @@ export class LlmAgentManager {
         reply: '',
       };
       this.runs.set(runId, { state, abort });
+      this.pruneMemoryRuns(runId);
       this.persist(studio, state);
       void this.executeChatTurn(studio, profile, apiKey, state, abort.signal);
       return state;
@@ -1234,6 +1297,8 @@ export class LlmAgentManager {
       status: 'running',
       startedAt: now(),
       instruction: input.instruction,
+      folderId: input.folderId !== undefined ? input.folderId : (targets[0]?.folderId ?? null),
+      projectId: input.mode === 'single' ? targets[0]?.id : input.projectId,
       allowQueueGeneration: input.allowQueueGeneration === true,
       concurrency,
       targetProjectIds: uniqueIds,
@@ -1250,10 +1315,7 @@ export class LlmAgentManager {
     };
     this.runs.set(runId, { state, abort });
     this.persist(studio, state);
-    if (this.runs.size > 30) {
-      const oldest = this.runs.keys().next().value;
-      if (oldest && oldest !== runId) this.runs.delete(oldest);
-    }
+    this.pruneMemoryRuns(runId);
 
     void this.executeRun(studio, profile, apiKey, targets, state, abort.signal);
     return state;
@@ -1311,6 +1373,7 @@ export class LlmAgentManager {
     };
     this.pushStep(state, { kind: 'info', summary: `후속 지시 전송 (${profile.name} · ${profile.model})` });
     this.runs.set(runId, { state, abort });
+    this.pruneMemoryRuns(runId);
     this.persist(studio, state);
 
     void this.executeChatTurn(studio, profile, apiKey, state, abort.signal);
@@ -1488,6 +1551,7 @@ export class LlmAgentManager {
     };
     this.pushStep(state, { kind: 'info', summary: `남은 ${remainingTargets.length}명 캐릭터부터 이어서 진행해요.` });
     this.runs.set(runId, { state, abort });
+    this.pruneMemoryRuns(runId);
     this.persist(studio, state);
 
     void this.executeRun(studio, profile, apiKey, remainingTargets, state, abort.signal);

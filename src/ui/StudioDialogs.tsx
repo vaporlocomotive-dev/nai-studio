@@ -9,7 +9,7 @@ export function NewProjectDialog({ folders, defaultFolderId, onClose, onCreated,
   const [folderId, setFolderId] = useState<string | null>(defaultFolderId);
   const validFolder = folderId === null || folders.some(folder => folder.id === folderId);
   const [name, setName] = useState(''); const [exportName, setExportName] = useState(''); const [sheet, setSheet] = useState(''); const [characterTags, setCharacterTags] = useState('');
-  const task = useTask(refresh);
+  const task = useTask();
   return <Dialog title="새 캐릭터" subtitle="캐릭터마다 시트와 감정 에셋을 따로 관리해요." onClose={onClose}>
     <form className="stack" onSubmit={event => { event.preventDefault(); if (!validFolder) return; void task.run(async () => { const project = await api<Project>('/api/projects', 'POST', { name: name.trim(), exportName: exportName.trim() || undefined, sheet, characterTags, folderId }); await refresh(); onCreated(project); }); }}>
       <div className="form-grid"><Field label="캐릭터 이름"><input required autoFocus value={name} onChange={event => setName(event.target.value)} placeholder="캐릭터 이름" /></Field><Field label="내보내기 이름" hint="비워 두면 캐릭터 이름을 사용해요."><input value={exportName} onChange={event => setExportName(event.target.value)} placeholder="파일명에 사용할 이름" /></Field></div>
@@ -34,14 +34,19 @@ export function ImportDialog({ folders, defaultFolderId, onClose, refresh, onImp
   </Dialog>;
 }
 
-export function ExportDialog({ state, project: initialProject, folderId, folderProjectIds: initialFolderProjectIds, folderName: initialFolderName, initialFolder = false, selectedAssetIds: initialSelectedAssetIds, onOpenBackup, onClose }: { state: StudioState; folderId: string | null; folderProjectIds: string[]; folderName: string; initialFolder?: boolean; project?: Project; selectedAssetIds: string[]; onOpenBackup?: () => void; onClose: () => void }) {
+export function ExportDialog({ state, project: initialProject, folderId, folderProjectIds: initialFolderProjectIds, folderName: initialFolderName, initialScope, selectedAssetIds: initialSelectedAssetIds, onOpenBackup, onClose }: { state: StudioState; folderId: string | null; folderProjectIds: string[]; folderName: string; initialScope?: 'current' | 'folder' | 'selected'; project?: Project; selectedAssetIds: string[]; onOpenBackup?: () => void; onClose: () => void }) {
   const [targets] = useState(() => ({ projectId: initialProject?.id, folderId, folderProjectIds: [...initialFolderProjectIds], folderName: initialFolderName, selectedAssetIds: [...initialSelectedAssetIds] }));
   const project = state.projects.find(item => item.id === targets.projectId);
   const folderName = targets.folderName;
   const folderExists = targets.folderId === null || (state.folders ?? []).some(folder => folder.id === targets.folderId);
   const folderProjectIds = folderExists ? targets.folderProjectIds.filter(id => state.projects.some(item => item.id === id && (item.folderId ?? null) === targets.folderId)) : [];
   const selectedAssetIds = targets.selectedAssetIds;
-  const [scope, setScope] = useState<'current' | 'folder' | 'all' | 'selected'>(initialFolder ? 'folder' : selectedAssetIds.length ? 'selected' : project ? 'current' : 'folder');
+  const [scope, setScope] = useState<'current' | 'folder' | 'all' | 'selected'>(() => {
+    if (initialScope === 'folder') return 'folder';
+    if (initialScope === 'selected' && selectedAssetIds.length) return 'selected';
+    if (initialScope === 'current' && project) return 'current';
+    return selectedAssetIds.length ? 'selected' : project ? 'current' : 'folder';
+  });
   const [quality, setQuality] = useState(state.settings.exportQuality); const [maxSide, setMaxSide] = useState(state.settings.exportMaxSide); const [folders, setFolders] = useState(true); const [result, setResult] = useState<ExportResult | null>(null);
   const task = useTask(); const available = state.assets.filter(asset => asset.kind !== 'reference' && state.projects.some(item => item.presets.some(preset => preset.resultAssetId === asset.id)));
   const scopedProjects = scope === 'folder' ? state.projects.filter(p => folderProjectIds.includes(p.id)) : state.projects;

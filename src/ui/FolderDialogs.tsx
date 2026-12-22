@@ -76,7 +76,7 @@ export function FolderDialog({ folder, count, styles = [], onOpenRollback, onClo
         {count > 0 && (!confirmAll ? (
           <Button variant="danger" busy={task.busy} onClick={() => setConfirmAll(true)}><Trash2 size={15} />폴더 + 내부 캐릭터 {count}명 통째로 삭제</Button>
         ) : (
-          <Button variant="primary" busy={task.busy} onClick={() => void task.run(async () => { await api(`/api/folders/${folder.id}?deleteProjects=1`, 'DELETE'); await refresh(); onRemoved(folder.id); })}><Trash2 size={15} />정말로 {count}명 모두 삭제 실행</Button>
+          <Button variant="danger" busy={task.busy} onClick={() => void task.run(async () => { await api(`/api/folders/${folder.id}?deleteProjects=1`, 'DELETE'); await refresh(); onRemoved(folder.id); })}><Trash2 size={15} />정말로 {count}명 모두 삭제 실행</Button>
         ))}
       </div>
     </div>}

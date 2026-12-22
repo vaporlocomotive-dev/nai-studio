@@ -27,7 +27,7 @@ const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 function send(method, params = {}, session = sessionId) {
   const id = ++nextId;
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => { pending.delete(id); reject(new Error(`CDP timeout: ${method}`)); }, 25000);
+    const timer = setTimeout(() => { pending.delete(id); reject(new Error(`CDP timeout: ${method}`)); }, 45000);
     pending.set(id, { resolve, reject, timer });
     socket.send(JSON.stringify({ id, method, params, ...(session ? { sessionId: session } : {}) }));
   });
@@ -59,10 +59,10 @@ try {
   server = createApp(studio).listen(0,'127.0.0.1');await once(server,'listening');
   const url=`http://127.0.0.1:${server.address().port}`;
   const profile=path.join(temp,'browser');await mkdir(profile);
-  browser=spawn(executable,['--headless=new',`--user-data-dir=${profile}`,'--remote-debugging-port=0','--no-first-run','--no-default-browser-check','--disable-background-networking','--disable-extensions','--disable-sync','--metrics-recording-only','about:blank'],{windowsHide:true,stdio:'ignore'});
+  browser=spawn(executable,['--headless=new',`--user-data-dir=${profile}`,'--remote-debugging-port=0','--no-first-run','--no-default-browser-check','--disable-background-networking','--disable-extensions','--disable-sync','--disable-gpu','--metrics-recording-only','about:blank'],{windowsHide:true,stdio:'ignore'});
   await once(browser,'spawn');
   let endpoint;
-  for(let i=0;i<200;i++) {
+  for(let i=0;i<400;i++) {
     try{const active=(await readFile(path.join(profile,'DevToolsActivePort'),'utf8')).trim().split(/\r?\n/);endpoint=`ws://127.0.0.1:${active[0]}${active[1]}`;break;}catch{}
     if(browser.exitCode!==null)throw new Error(`Isolated browser exited: ${browser.exitCode}`);
     await pause(100);

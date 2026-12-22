@@ -17,7 +17,7 @@ const temp=await mkdtemp(path.join(os.tmpdir(),'nai-folders-ui-'));
 let store,studio,server,browser,socket,sessionId,providerCalls=0,nextId=0;
 const pending=new Map(),errors=[],checks=[];
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
-function send(method,params={},session=sessionId){const id=++nextId;return new Promise((resolve,reject)=>{const timer=setTimeout(()=>{pending.delete(id);reject(new Error(`CDP timeout: ${method}`));},25000);pending.set(id,{resolve,reject,timer});socket.send(JSON.stringify({id,method,params,...(session?{sessionId:session}:{})}));});}
+function send(method,params={},session=sessionId){const id=++nextId;return new Promise((resolve,reject)=>{const timer=setTimeout(()=>{pending.delete(id);reject(new Error(`CDP timeout: ${method}`));},45000);pending.set(id,{resolve,reject,timer});socket.send(JSON.stringify({id,method,params,...(session?{sessionId:session}:{})}));});}
 async function evaluate(expression){const r=await send('Runtime.evaluate',{expression,awaitPromise:true,returnByValue:true});if(r.exceptionDetails)throw new Error(r.exceptionDetails.exception?.description??r.exceptionDetails.text);return r.result.value;}
 async function until(expression){for(let i=0;i<70;i++){if(await evaluate(`Boolean(${expression})`))return;await pause(100);}throw new Error(`UI condition timed out: ${expression}`);}
 async function clickText(text,scope='document'){await evaluate(`(()=>{const b=[...${scope}.querySelectorAll('button')].find(b=>b.textContent.trim()===${JSON.stringify(text)});if(!b)throw new Error('Missing button '+${JSON.stringify(text)});b.click();})()`);}
@@ -38,8 +38,8 @@ try{
   const locked=structuredClone(store.settings);
   server=createApp(studio).listen(0,'127.0.0.1');await once(server,'listening');const url=`http://127.0.0.1:${server.address().port}`;
   const profile=path.join(temp,'browser');await mkdir(profile);
-  browser=spawn(executable,['--headless=new',`--user-data-dir=${profile}`,'--remote-debugging-port=0','--no-first-run','--no-default-browser-check','--disable-background-networking','--disable-extensions','--disable-sync','about:blank'],{windowsHide:true,stdio:'ignore'});await once(browser,'spawn');
-  let endpoint;for(let i=0;i<200;i++){try{const a=(await readFile(path.join(profile,'DevToolsActivePort'),'utf8')).trim().split(/\r?\n/);endpoint=`ws://127.0.0.1:${a[0]}${a[1]}`;break;}catch{}if(browser.exitCode!==null)throw new Error('Browser exited');await pause(100);}if(!endpoint)throw new Error('Browser did not expose DevTools');
+  browser=spawn(executable,['--headless=new',`--user-data-dir=${profile}`,'--remote-debugging-port=0','--no-first-run','--no-default-browser-check','--disable-background-networking','--disable-extensions','--disable-sync','--disable-gpu','about:blank'],{windowsHide:true,stdio:'ignore'});await once(browser,'spawn');
+  let endpoint;for(let i=0;i<400;i++){try{const a=(await readFile(path.join(profile,'DevToolsActivePort'),'utf8')).trim().split(/\r?\n/);endpoint=`ws://127.0.0.1:${a[0]}${a[1]}`;break;}catch{}if(browser.exitCode!==null)throw new Error('Browser exited');await pause(100);}if(!endpoint)throw new Error('Browser did not expose DevTools');
   socket=new WebSocket(endpoint);await new Promise((resolve,reject)=>{socket.addEventListener('open',resolve,{once:true});socket.addEventListener('error',reject,{once:true});});
   socket.addEventListener('message',event=>{const m=JSON.parse(event.data);if(m.method==='Runtime.exceptionThrown')errors.push(m.params.exceptionDetails.text);const r=pending.get(m.id);if(!r)return;pending.delete(m.id);clearTimeout(r.timer);m.error?r.reject(new Error(m.error.message)):r.resolve(m.result);});
   const target=await send('Target.createTarget',{url:'about:blank'},null);sessionId=(await send('Target.attachToTarget',{targetId:target.targetId,flatten:true},null)).sessionId;

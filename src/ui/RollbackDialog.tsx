@@ -42,7 +42,8 @@ export function RollbackDialog({ state, project, preset, folderId, folderName, i
   const [restoreImages, setRestoreImages] = useState(false);
   const [checkpointLabel, setCheckpointLabel] = useState('');
   const [notice, setNotice] = useState('');
-  const task = useTask(refresh);
+  const task = useTask();
+  const isInitialLoading = loading && snapshots.length === 0 && !folderSummary;
 
   const folderRouteKey = folderId ?? 'unfiled';
 
@@ -100,9 +101,9 @@ export function RollbackDialog({ state, project, preset, folderId, folderName, i
       <ErrorNotice message={task.error} onDismiss={() => task.setError(null)} />
       {notice && <div className="inline-note"><Check size={18} /><p>{notice}</p></div>}
 
-      {loading ? <p className="muted">롤백 기록을 불러오는 중…</p> : null}
+      {isInitialLoading ? <p className="muted">롤백 기록을 불러오는 중…</p> : null}
 
-      {!loading && tab === 'character' && project && (
+      {!isInitialLoading && tab === 'character' && project && (
         <div className="stack">
           <div className="style-save-row">
             <Field label={`${project.name} 수동 백업 시점 저장`} hint="AI에게 큰 수정을 맡기기 전에 백업해 두면 안심이에요.">
@@ -147,6 +148,7 @@ export function RollbackDialog({ state, project, preset, folderId, folderName, i
                   <div className="button-row end">
                     <Button variant="primary" busy={task.busy} onClick={() => void task.run(async () => {
                       await api(`/api/projects/${project.id}/rollback`, 'POST', { snapshotId: snap.id, restoreImageSelections: restoreImages });
+                      await refresh();
                       onRolledBack?.();
                       setNotice(`‘${snap.label}’ 시점으로 캐릭터 전체를 롤백했어요! (롤백 직전 상태도 자동 백업됨)`);
                       await loadAll();
@@ -159,7 +161,7 @@ export function RollbackDialog({ state, project, preset, folderId, folderName, i
         </div>
       )}
 
-      {!loading && tab === 'preset' && project && preset && (
+      {!isInitialLoading && tab === 'preset' && project && preset && (
         <div className="stack">
           <div className="inline-note">
             <History size={18} />
@@ -190,6 +192,7 @@ export function RollbackDialog({ state, project, preset, folderId, folderName, i
                   <div className="button-row end">
                     <Button variant="primary" busy={task.busy} onClick={() => void task.run(async () => {
                       await api(`/api/projects/${project.id}/rollback`, 'POST', { snapshotId: snap.id, presetKey: preset.key, restoreImageSelections: restoreImages });
+                      await refresh();
                       onRolledBack?.();
                       setNotice(`‘${preset.label}’ 프리셋만 ‘${snap.label}’ 시점으로 롤백했어요!`);
                       await loadAll();
@@ -202,7 +205,7 @@ export function RollbackDialog({ state, project, preset, folderId, folderName, i
         </div>
       )}
 
-      {!loading && tab === 'folder' && folderSummary && (
+      {!isInitialLoading && tab === 'folder' && folderSummary && (
         <div className="stack">
           <div className="rollback-card ai-snap">
             <div className="rollback-card-head">
@@ -221,6 +224,7 @@ export function RollbackDialog({ state, project, preset, folderId, folderName, i
             <div className="button-row end">
               <Button variant="primary" busy={task.busy} disabled={folderSummary.lastAiEligible.length === 0} onClick={() => void task.run(async () => {
                 const res = await api<{ restored: number; skipped: number }>(`/api/folders/${folderRouteKey}/rollback`, 'POST', { mode: 'last-ai', restoreImageSelections: restoreImages });
+                await refresh();
                 onRolledBack?.();
                 setNotice(`폴더 내 ${res.restored}명 캐릭터를 마지막 AI 작업 직전으로 일괄 롤백했어요! (롤백 직전 상태도 폴더 백업으로 자동 저장됨)`);
                 await loadAll();

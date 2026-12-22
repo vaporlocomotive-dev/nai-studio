@@ -16,7 +16,7 @@ export function FolderSidebar({ state, search, selectedFolderId, selectedProject
   const query = search.trim().toLocaleLowerCase();
   const groups = [...(state.folders ?? []).map(folder => ({ id: folder.id as string | null, name: folder.name, folder })), { id: null, name: '미분류', folder: undefined }];
   function toggle(key: string) {
-    setCollapsed(current => { const next = new Set(current); if (next.has(key)) next.delete(key); else next.add(key); localStorage.setItem('nai-studio-collapsed-folders', JSON.stringify([...next])); return next; });
+    setCollapsed(current => { const next = new Set(current); if (next.has(key)) next.delete(key); else next.add(key); try { localStorage.setItem('nai-studio-collapsed-folders', JSON.stringify([...next])); } catch { /* ignore quota */ } return next; });
   }
   let shown = 0;
   return <div className="project-list" aria-label="캐릭터 폴더 목록">{groups.map(group => {

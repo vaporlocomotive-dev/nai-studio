@@ -18,7 +18,8 @@ export function Dialog({ title, subtitle, children, onClose, className = '', foo
   useEffect(() => {
     const element = dialog.current!;
     element.showModal();
-    element.querySelector<HTMLElement>('[autofocus], .dialog-body input:not([type="file"]):not([type="hidden"]):not([disabled]), .dialog-body textarea:not([disabled]), .dialog-body select:not([disabled])')?.focus({ preventScroll: true });
+    const preferred = element.querySelector<HTMLElement>('[autofocus], .dialog-body input:not([type="file"]):not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([disabled]), .dialog-body textarea:not([disabled]), .dialog-body select:not([disabled])');
+    (preferred ?? element).focus({ preventScroll: true });
     return () => element.close();
   }, []);
   const isOutsideRect = (element: HTMLDialogElement, clientX: number, clientY: number) => {
@@ -27,6 +28,7 @@ export function Dialog({ title, subtitle, children, onClose, className = '', foo
   };
   return <dialog
     ref={dialog}
+    tabIndex={-1}
     className={`dialog ${className}`}
     aria-labelledby={id}
     onCancel={event => { event.preventDefault(); close.current(); }}
@@ -60,21 +62,23 @@ export function ErrorNotice({ message, onDismiss }: { message: string | null; on
 }
 
 export function useTask(onSuccess?: () => Promise<unknown> | unknown) {
-  const [busy, setBusy] = useState(false);
+  const [activeCount, setActiveCount] = useState(0);
   const [error, setError] = useState<string | null>(null);
   async function run<T>(task: () => Promise<T>): Promise<T | undefined> {
-    setBusy(true); setError(null);
+    setActiveCount(c => c + 1); setError(null);
     try { const result = await task(); await onSuccess?.(); return result; }
     catch (failure) { setError(errorMessage(failure)); return undefined; }
-    finally { setBusy(false); }
+    finally { setActiveCount(c => Math.max(0, c - 1)); }
   }
-  return { busy, error, setError, run };
+  return { busy: activeCount > 0, error, setError, run };
 }
 
 export function CopyButton({ value }: { value: string }) {
   const [copied, setCopied] = useState(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const task = useTask();
-  return <><Button busy={task.busy} onClick={() => void task.run(async () => { await navigator.clipboard.writeText(value); setCopied(true); setTimeout(() => setCopied(false), 2500); })}>{copied ? <Check size={15} /> : <Copy size={15} />}{copied ? '복사됨' : '복사'}</Button><ErrorNotice message={task.error} /></>;
+  useEffect(() => () => { if (timerRef.current) clearTimeout(timerRef.current); }, []);
+  return <><Button busy={task.busy} onClick={() => void task.run(async () => { await navigator.clipboard.writeText(value); setCopied(true); if (timerRef.current) clearTimeout(timerRef.current); timerRef.current = setTimeout(() => setCopied(false), 2500); })}>{copied ? <Check size={15} /> : <Copy size={15} />}{copied ? '복사됨' : '복사'}</Button><ErrorNotice message={task.error} /></>;
 }
 
 export function EmptyState({ icon, title, children, action }: { icon: ReactNode; title: string; children?: ReactNode; action?: ReactNode }) {

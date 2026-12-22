@@ -548,14 +548,17 @@ function importNyoruFolderArchive(files: Archive, result: ImportResult, source: 
 
 function importArchive(files: Archive, result: ImportResult, source: string) {
   if (files.has('studio-backup.json')) {
+    const prevSkipRawArchive = result.skipRawArchive;
+    result.skipRawArchive = true;
     try {
       if (importNyoruStudioBackupArchive(files, result, source)) {
         if (!result.projects.length && !result.styles.length) warn(result, `${source}: 인식할 수 있는 프로젝트/카드/그림체가 없습니다. 결과 이미지 전용 ZIP/TAR는 이미지 가져오기를 사용해 주세요.`);
         return;
       }
+      result.skipRawArchive = prevSkipRawArchive;
     } catch (error) {
-      if (result.skipRawArchive || result.projects.length >= IMPORT_LIMITS.projects) throw error;
-      warn(result, `studio-backup.json: ${(error as Error).message}`);
+      result.skipRawArchive = true;
+      throw error;
     }
   }
   if (importNyoruFolderArchive(files, result, source)) {

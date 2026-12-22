@@ -35,16 +35,22 @@ export function RisuPresetPanel({ compact = false, locked = false, onChanged }: 
   const [selectedId, setSelectedId] = useState<string>('');
   const [controllerOpen, setControllerOpen] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
+  const selectedIdRef = useRef(selectedId);
+  selectedIdRef.current = selectedId;
+  const savedVarsRef = useRef(new Map<string, Record<string, string>>());
   const updateSeqByKey = useRef(new Map<string, number>());
   const task = useTask();
 
   const loadPresets = async (preferId?: string) => {
     try {
       const list = await api<RisuPromptPresetSummary[]>('/api/llm/risu-presets');
+      savedVarsRef.current = new Map(list.map(p => [p.id, { ...p.variables }]));
       setPresets(list);
+      const currentId = selectedIdRef.current;
       const nextSel = preferId && list.some(p => p.id === preferId)
         ? preferId
-        : (list.find(p => p.id === selectedId)?.id ?? list.find(p => p.enabled)?.id ?? list[0]?.id ?? '');
+        : (list.find(p => p.id === currentId)?.id ?? list.find(p => p.enabled)?.id ?? list[0]?.id ?? '');
+      selectedIdRef.current = nextSel;
       setSelectedId(nextSel);
     } catch (error) {
       task.setError(errorMessage(error));
@@ -80,6 +86,8 @@ export function RisuPresetPanel({ compact = false, locked = false, onChanged }: 
         variables: { [varKey]: value },
       });
       if (updateSeqByKey.current.get(token) !== seq) return;
+      const prevSaved = savedVarsRef.current.get(updated.id) ?? {};
+      savedVarsRef.current.set(updated.id, { ...prevSaved, [varKey]: updated.variables[varKey] ?? value });
       setPresets(prev => prev.map(p => p.id === updated.id
         ? { ...p, updatedAt: updated.updatedAt, variables: { ...p.variables, [varKey]: updated.variables[varKey] ?? value } }
         : p));
@@ -87,7 +95,12 @@ export function RisuPresetPanel({ compact = false, locked = false, onChanged }: 
     } catch (error) {
       if (updateSeqByKey.current.get(token) === seq) {
         task.setError(errorMessage(error));
-        void loadPresets(presetId);
+        const prevVal = savedVarsRef.current.get(presetId)?.[varKey];
+        if (prevVal !== undefined) {
+          setPresets(prev => prev.map(p => p.id === presetId ? { ...p, variables: { ...p.variables, [varKey]: prevVal } } : p));
+        } else {
+          void loadPresets();
+        }
       }
     }
   };
@@ -225,7 +238,10 @@ export function RisuPresetPanel({ compact = false, locked = false, onChanged }: 
                         <input
                           value={curVal}
                           onChange={event => setPresets(prev => prev.map(p => p.id === selected.id ? { ...p, variables: { ...p.variables, [varKey]: event.target.value } } : p))}
-                          onBlur={event => void updateVariable(varKey, event.target.value)}
+                          onBlur={event => {
+                            const prevSaved = savedVarsRef.current.get(selected.id)?.[varKey] ?? '';
+                            if (event.target.value !== prevSaved) void updateVariable(varKey, event.target.value);
+                          }}
                           placeholder={ctrl.label}
                         />
                       </Field>

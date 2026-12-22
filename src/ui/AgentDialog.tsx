@@ -40,7 +40,7 @@ export function AgentDialog({
   folderProjects: Project[];
   folderName: string;
   onOpenLlmSettings: () => void;
-  onOpenRollback: (tab: 'character' | 'folder') => void;
+  onOpenRollback: (tab: 'character' | 'folder', target?: { folderId?: string | null; projectId?: string }) => void;
   refresh: () => Promise<void>;
   onClose: () => void;
 }) {
@@ -210,6 +210,7 @@ export function AgentDialog({
       const started = await api<LlmRunState>('/api/llm/runs', 'POST', {
         profileId: profileId || undefined,
         mode: 'folder' as const,
+        folderId,
         projectIds: selectedIds,
         instruction: folderInstruction.trim(),
         allowQueueGeneration,
@@ -309,7 +310,12 @@ export function AgentDialog({
     footer={<>
       {activeRun && !isRunning && (
         <>
-          <Button variant="ghost" onClick={() => onOpenRollback(activeRun.mode === 'folder' ? 'folder' : 'character')}>
+          <Button variant="ghost" onClick={() => onOpenRollback(
+            activeRun.mode === 'folder' ? 'folder' : 'character',
+            activeRun.mode === 'folder'
+              ? { folderId: activeRun.folderId !== undefined ? activeRun.folderId : state.projects.find(p => p.id === activeRun.targetProjectIds[0])?.folderId }
+              : { projectId: activeRun.projectId ?? activeRun.targetProjectIds[0] },
+          )}>
             <RotateCcw size={15} />결과 롤백
           </Button>
           <Button variant="ghost" busy={task.busy} onClick={() => void deleteRun(activeRun.id)}>
@@ -331,11 +337,11 @@ export function AgentDialog({
         <Button variant="primary" disabled={profiles.length === 0 || !selectedIds.length || !folderInstruction.trim()} busy={task.busy} onClick={() => void startFolderBatch()}>
           <Play size={15} />선택 {selectedIds.length}명 일괄 실행
         </Button>
-      ) : (
+      ) : (!activeRun || activeRun.mode === 'chat') ? (
         <Button variant="primary" disabled={profiles.length === 0 || !chatInput.trim()} busy={task.busy} onClick={() => void sendChat()}>
           <Send size={15} />전송
         </Button>
-      )}
+      ) : null}
     </>}
   >
     <ErrorNotice message={task.error} onDismiss={() => task.setError(null)} />
@@ -524,7 +530,7 @@ export function AgentDialog({
             </div>
           )}
 
-        {mode === 'chat' ? (
+        {mode === 'chat' && (!activeRun || activeRun.mode === 'chat') ? (
           <div className="agent-chat-area">
             <div className="agent-chat-thread" ref={chatScrollRef}>
               {chatMessages.length === 0 ? (
@@ -598,6 +604,7 @@ export function AgentDialog({
           </div>
         ) : (
           <>
+            {mode === 'folder' && <>
             <section className="agent-folder-box">
               <div className="agent-folder-head">
                 <strong>{folderName} 폴더 대상 선택 ({selectedIds.length} / {folderProjects.length})</strong>
@@ -628,6 +635,7 @@ export function AgentDialog({
             <Field label="폴더 공통 지시문">
               <textarea rows={3} value={folderInstruction} disabled={isRunning} onChange={event => setFolderInstruction(event.target.value)} />
             </Field>
+            </>}
 
             {activeRun && activeRun.mode !== 'chat' && (
               <section className={`agent-run-panel status-${activeRun.status}`} aria-live="polite">
