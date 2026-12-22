@@ -1220,6 +1220,10 @@ export async function restoreStudioBackup(
       throw err;
     }
 
+    // A merge restore only pauses the queue while files/SQLite are swapped; restore the previous running state.
+    // Replace restore intentionally leaves the queue paused (active jobs were cleared).
+    if (options.mode === 'merge' && !wasPaused) studio.resume();
+
     if (options.mode === 'replace') {
       studio.clearJobs({ scope: 'active' });
       options.llmAgent?.resetForReplace(studio);

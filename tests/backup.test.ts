@@ -300,6 +300,37 @@ test('merge mode preserves unrelated projects, merges same-name folders, checkpo
   assert.ok(snaps.some(s => s.source === 'checkpoint' && s.project.sheet === 'old sheet'));
 });
 
+test('merge restore resumes a previously running queue while replace restore keeps it paused', async t => {
+  const src = await makeStudioServer(t, 91);
+  const dst = await makeStudioServer(t, 92);
+  await src.apiJson('/api/projects', 'POST', { name: 'MergeQueueState' }, 201);
+  await dst.apiJson('/api/projects', 'POST', { name: 'LocalQueueState' }, 201);
+  const zipBuf = Buffer.from(await (await fetch(`${src.base}/api/backup/export`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-studio-csrf': src.csrfToken },
+    body: JSON.stringify({}),
+  })).arrayBuffer());
+
+  dst.studio.resume();
+  assert.equal(dst.store.paused, false);
+  const mergeRes = await fetch(`${dst.base}/api/backup/restore`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/zip', 'x-studio-csrf': dst.csrfToken, 'x-restore-mode': 'merge', 'x-restore-settings': '0' },
+    body: new Uint8Array(zipBuf),
+  });
+  assert.equal(mergeRes.status, 200, await mergeRes.clone().text());
+  assert.equal(dst.store.paused, false, 'merge restore must not leave a previously running queue paused');
+
+  dst.studio.resume();
+  const replaceRes = await fetch(`${dst.base}/api/backup/restore`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/zip', 'x-studio-csrf': dst.csrfToken, 'x-restore-mode': 'replace' },
+    body: new Uint8Array(zipBuf),
+  });
+  assert.equal(replaceRes.status, 200, await replaceRes.clone().text());
+  assert.equal(dst.store.paused, true, 'replace restore keeps the queue paused');
+});
+
 test('includeHistoryAssets=false excludes unselected history images and snapshots while keeping active and reference assets', async t => {
   const src = await makeStudioServer(t, 51);
   const p = await src.apiJson<Project>('/api/projects', 'POST', { name: 'TrimHistory' }, 201);
@@ -478,6 +509,30 @@ test('folder full-backup ZIP exports and restores via /api/import with design, p
   assert.equal(restored.references[0]!.mode, 'outfit');
   assert.equal(restored.references[0]!.strength, 2.0);
   assert.deepEqual(await readFile(dst.studio.assetPath(restored.references[0]!.assetId)), refPng);
+});
+
+test('folder bundle import preserves an intentionally empty preset list instead of seeding default emotions', async t => {
+  const src = await makeStudioServer(t, 73);
+  const dst = await makeStudioServer(t, 74);
+  const folder = await src.apiJson<ProjectFolder>('/api/folders', 'POST', { name: 'EmptyPresetBundle' }, 201);
+  const proj = await src.apiJson<Project>('/api/projects', 'POST', { name: '프리셋 없음', folderId: folder.id }, 201);
+  await src.apiJson(`/api/projects/${proj.id}/presets/delete`, 'POST', { all: true });
+  assert.equal(src.studio.project(proj.id).presets.length, 0);
+
+  const bundleRes = await fetch(`${src.base}/api/folders/${folder.id}/export-bundle`);
+  assert.equal(bundleRes.status, 200);
+  const bundleBuf = Buffer.from(await bundleRes.arrayBuffer());
+  const form = new FormData();
+  form.append('files', new Blob([new Uint8Array(bundleBuf)], { type: 'application/zip' }), 'EmptyPresetBundle-full-backup.zip');
+  const impRes = await fetch(`${dst.base}/api/import`, {
+    method: 'POST',
+    headers: { 'x-studio-csrf': dst.csrfToken },
+    body: form,
+  });
+  assert.equal(impRes.status, 200);
+  const imported = await impRes.json() as { projects: Project[]; warnings: string[] };
+  assert.equal(imported.projects.length, 1, imported.warnings.join('\n'));
+  assert.equal(imported.projects[0]!.presets.length, 0, 'explicit empty presets must stay empty');
 });
 
 test('restore hardening: secret stripping, llmAgent reset, builtin spoofing, blocks validation, duplicate snapshots, theme gating, and concurrency lock', async t => {

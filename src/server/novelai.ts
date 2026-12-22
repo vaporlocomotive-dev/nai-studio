@@ -236,6 +236,24 @@ async function prepareReference(data: Buffer, isV5: boolean): Promise<string> {
       }
     }
     const plan = planV5ReferenceBucket(srcWidth, srcHeight);
+    if (plan.resizeWidth * plan.resizeHeight > 4_000_000) {
+      // Very tall/wide inputs would otherwise create an enormous intermediate image before cropping.
+      // Center-crop the source to the target bucket aspect ratio first, then scale straight to the bucket.
+      const bucketRatio = plan.width / plan.height;
+      const sourceRatio = srcWidth / srcHeight;
+      let cropWidth = srcWidth, cropHeight = srcHeight, cropLeft = 0, cropTop = 0;
+      if (sourceRatio > bucketRatio) {
+        cropWidth = Math.max(1, Math.round(srcHeight * bucketRatio));
+        cropLeft = Math.floor((srcWidth - cropWidth) / 2);
+      } else if (sourceRatio < bucketRatio) {
+        cropHeight = Math.max(1, Math.round(srcWidth / bucketRatio));
+        cropTop = Math.floor((srcHeight - cropHeight) / 2);
+      }
+      return (await sharp(source)
+        .extract({ left: cropLeft, top: cropTop, width: cropWidth, height: cropHeight })
+        .resize(plan.width, plan.height, { fit: 'fill' })
+        .png().toBuffer()).toString('base64');
+    }
     return (await sharp(source)
       .resize(plan.resizeWidth, plan.resizeHeight, { fit: 'fill' })
       .extract({ left: plan.left, top: plan.top, width: plan.width, height: plan.height })

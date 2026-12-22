@@ -126,6 +126,18 @@ test('V5 precise reference supports outfit, preferSameOutfit captions, strength 
   assert.deepEqual(payload.parameters.director_reference_information_extracted, [1, 1, 1, 1]);
 });
 
+test('extreme-aspect V5 references crop before resizing instead of allocating oversized intermediates', async () => {
+  const tall = await sharp({ create: { width: 64, height: 20000, channels: 3, background: { r: 10, g: 20, b: 30 } } }).png().toBuffer();
+  const payload = await buildPayload({
+    ...input({ model: 'v5-full', allowAnlas: true }),
+    references: [{ data: tall, strength: 1, fidelity: 1, mode: 'character' }],
+  });
+  const meta = await sharp(Buffer.from((payload.parameters.director_reference_images as string[])[0]!, 'base64')).metadata();
+  assert.equal(meta.width, 256);
+  assert.equal(meta.height, 4096);
+  assert.equal(meta.hasAlpha, false);
+});
+
 test('free eligibility includes pixel and step bounds and excludes all charged references', async () => {
   assert.equal(isFreeEligible(settings()), true);
   assert.equal(isFreeEligible(settings({ width: 1024, height: 1024 })), true);
