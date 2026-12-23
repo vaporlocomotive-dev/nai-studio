@@ -63,7 +63,7 @@ export async function apiDownload(path: string, body: unknown, fallbackFilename:
   document.body.appendChild(link);
   link.click();
   link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
   return { size: blob.size, filename };
 }
 
