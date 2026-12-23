@@ -467,17 +467,45 @@ function evalWhenCondition(header: string, vars: Record<string, string>): boolea
 
 const MAX_CBS_STEPS = 15_000;
 const MAX_CBS_OUTPUT = 512_000;
+const MAX_CBS_VAR_VALUE = 64 * 1024;
+const MAX_CBS_TOTAL_VAR_BYTES = 512 * 1024;
+const MAX_CBS_VAR_KEYS = 512;
+
+function measureVarStore(vars: Record<string, string>, tempVars: Record<string, string>) {
+  let bytes = 0;
+  let keys = 0;
+  for (const k of Object.keys(vars)) { keys++; bytes += k.length + (vars[k]?.length ?? 0); }
+  for (const k of Object.keys(tempVars)) { keys++; bytes += k.length + (tempVars[k]?.length ?? 0); }
+  return { bytes, keys };
+}
 
 /** Evaluate RisuAI CBS (Curly Braced Syntax) macros inside a prompt template block. */
 export function evaluateCbs(
   template: string,
   variables: Record<string, string>,
   ctx: { char?: string; user?: string; userInput?: string } = {},
-  sharedState?: { vars: Record<string, string>; tempVars: Record<string, string> },
+  sharedState?: { vars: Record<string, string>; tempVars: Record<string, string>; budget?: { bytes: number; keys: number } },
 ): string {
   const vars: Record<string, string> = sharedState ? sharedState.vars : createSafeVarStore(variables);
   const tempVars: Record<string, string> = sharedState ? sharedState.tempVars : createSafeVarStore();
+  const budget = sharedState
+    ? (sharedState.budget ??= measureVarStore(vars, tempVars))
+    : measureVarStore(vars, tempVars);
   let steps = 0;
+
+  function setBoundedVar(store: Record<string, string>, key: string, rawValue: string) {
+    if (!isSafeVarKey(key)) return;
+    const value = rawValue.length > MAX_CBS_VAR_VALUE ? rawValue.slice(0, MAX_CBS_VAR_VALUE) : rawValue;
+    const existed = Object.hasOwn(store, key);
+    if (!existed && budget.keys >= MAX_CBS_VAR_KEYS) return;
+    const prevBytes = existed ? key.length + (store[key]?.length ?? 0) : 0;
+    const nextBytes = key.length + value.length;
+    const projected = budget.bytes - prevBytes + nextBytes;
+    if (projected > MAX_CBS_TOTAL_VAR_BYTES) return;
+    store[key] = value;
+    budget.bytes = projected;
+    if (!existed) budget.keys++;
+  }
 
   function evalInlineMacro(inner: string): string {
     const trimmed = inner.trim();
@@ -501,7 +529,7 @@ export function evaluateCbs(
       }
       case 'setvar': {
         const key = (parts[1] ?? '').trim();
-        if (isSafeVarKey(key)) vars[key] = parts.slice(2).join('::');
+        setBoundedVar(vars, key, parts.slice(2).join('::'));
         return '';
       }
       case 'gettempvar': {
@@ -510,7 +538,7 @@ export function evaluateCbs(
       }
       case 'settempvar': {
         const key = (parts[1] ?? '').trim();
-        if (isSafeVarKey(key)) tempVars[key] = parts.slice(2).join('::');
+        setBoundedVar(tempVars, key, parts.slice(2).join('::'));
         return '';
       }
       case 'equal':

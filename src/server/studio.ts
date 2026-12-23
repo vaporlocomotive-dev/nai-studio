@@ -645,6 +645,7 @@ export class Studio {
     return { batchId, queued: candidates.length };
   }
   pause() { this.store.paused = true; return { paused: true }; }
+  abortActive() { this.abort?.abort(); }
   resume() { for (const j of this.store.list<Job>('jobs')) if (j.status === 'waiting') this.store.put('jobs',{...j,status:'queued',error:undefined}); this.nextRun = 0; this.store.paused = false; return { paused: false }; }
   cancelJob(jobId: string) { const j = this.store.get<Job>('jobs',jobId); if (!j) throw new StudioError('작업을 찾을 수 없습니다.',404); if (['completed','cancelled'].includes(j.status)) return j; this.store.put('jobs',{...j,status:'cancelled',completedAt:now()}); if (j.status === 'running') this.abort?.abort(); return this.store.get<Job>('jobs',jobId); }
   deleteJob(jobId: string) {

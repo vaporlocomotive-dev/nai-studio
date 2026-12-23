@@ -38,14 +38,17 @@ export function RisuPresetPanel({ compact = false, locked = false, onChanged }: 
   const selectedIdRef = useRef(selectedId);
   selectedIdRef.current = selectedId;
   const savedVarsRef = useRef(new Map<string, Record<string, string>>());
+  const dispatchedVarsRef = useRef(new Map<string, Record<string, string>>());
   const updateSeqByKey = useRef(new Map<string, number>());
   const pendingTextRef = useRef(new Map<string, { presetId: string; varKey: string; value: string }>());
   const task = useTask();
 
   useEffect(() => () => {
     for (const pending of pendingTextRef.current.values()) {
-      const prevSaved = savedVarsRef.current.get(pending.presetId)?.[pending.varKey] ?? '';
-      if (pending.value !== prevSaved) {
+      const prevDispatched = dispatchedVarsRef.current.get(pending.presetId)?.[pending.varKey]
+        ?? savedVarsRef.current.get(pending.presetId)?.[pending.varKey]
+        ?? '';
+      if (pending.value !== prevDispatched) {
         void api(`/api/llm/risu-presets/${pending.presetId}`, 'PATCH', { variables: { [pending.varKey]: pending.value } }).catch(() => {});
       }
     }
@@ -56,6 +59,7 @@ export function RisuPresetPanel({ compact = false, locked = false, onChanged }: 
     try {
       const list = await api<RisuPromptPresetSummary[]>('/api/llm/risu-presets');
       savedVarsRef.current = new Map(list.map(p => [p.id, { ...p.variables }]));
+      dispatchedVarsRef.current = new Map(list.map(p => [p.id, { ...p.variables }]));
       setPresets(list);
       const currentId = selectedIdRef.current;
       const nextSel = preferId && list.some(p => p.id === preferId)
@@ -90,6 +94,8 @@ export function RisuPresetPanel({ compact = false, locked = false, onChanged }: 
     const token = `${presetId}:${varKey}`;
     const seq = (updateSeqByKey.current.get(token) ?? 0) + 1;
     updateSeqByKey.current.set(token, seq);
+    const prevDispatchedMap = dispatchedVarsRef.current.get(presetId) ?? {};
+    dispatchedVarsRef.current.set(presetId, { ...prevDispatchedMap, [varKey]: value });
     // Optimistic update for snappy UI
     setPresets(prev => prev.map(p => p.id === presetId ? { ...p, variables: { ...p.variables, [varKey]: value } } : p));
     try {
@@ -98,9 +104,12 @@ export function RisuPresetPanel({ compact = false, locked = false, onChanged }: 
       });
       if (updateSeqByKey.current.get(token) !== seq) return;
       const prevSaved = savedVarsRef.current.get(updated.id) ?? {};
-      savedVarsRef.current.set(updated.id, { ...prevSaved, [varKey]: updated.variables[varKey] ?? value });
+      const committed = updated.variables[varKey] ?? value;
+      savedVarsRef.current.set(updated.id, { ...prevSaved, [varKey]: committed });
+      const curDispatched = dispatchedVarsRef.current.get(updated.id) ?? {};
+      dispatchedVarsRef.current.set(updated.id, { ...curDispatched, [varKey]: committed });
       setPresets(prev => prev.map(p => p.id === updated.id
-        ? { ...p, updatedAt: updated.updatedAt, variables: { ...p.variables, [varKey]: updated.variables[varKey] ?? value } }
+        ? { ...p, updatedAt: updated.updatedAt, variables: { ...p.variables, [varKey]: committed } }
         : p));
       onChanged?.();
     } catch (error) {
@@ -108,6 +117,8 @@ export function RisuPresetPanel({ compact = false, locked = false, onChanged }: 
         task.setError(errorMessage(error));
         const prevVal = savedVarsRef.current.get(presetId)?.[varKey];
         if (prevVal !== undefined) {
+          const curDispatched = dispatchedVarsRef.current.get(presetId) ?? {};
+          dispatchedVarsRef.current.set(presetId, { ...curDispatched, [varKey]: prevVal });
           setPresets(prev => prev.map(p => p.id === presetId ? { ...p, variables: { ...p.variables, [varKey]: prevVal } } : p));
         } else {
           void loadPresets();
@@ -226,7 +237,7 @@ export function RisuPresetPanel({ compact = false, locked = false, onChanged }: 
                     if (ctrl.kind === 'boolean') {
                       return (
                         <Toggle
-                          key={ctrl.key}
+                          key={`${selected.id}:${ctrl.key}`}
                           label={ctrl.label}
                           checked={curVal === '1' || curVal === 'true'}
                           onChange={checked => void updateVariable(varKey, checked ? '1' : '0')}
@@ -235,7 +246,7 @@ export function RisuPresetPanel({ compact = false, locked = false, onChanged }: 
                     }
                     if (ctrl.kind === 'select') {
                       return (
-                        <Field key={ctrl.key} label={ctrl.label}>
+                        <Field key={`${selected.id}:${ctrl.key}`} label={ctrl.label}>
                           <select value={curVal} onChange={event => void updateVariable(varKey, event.target.value)}>
                             {ctrl.options.map((opt, optIdx) => (
                               <option key={`${ctrl.key}-${optIdx}`} value={String(optIdx)}>{opt}</option>
@@ -245,7 +256,7 @@ export function RisuPresetPanel({ compact = false, locked = false, onChanged }: 
                       );
                     }
                     return (
-                      <Field key={ctrl.key} label={ctrl.label}>
+                      <Field key={`${selected.id}:${ctrl.key}`} label={ctrl.label}>
                         <input
                           value={curVal}
                           onChange={event => {
@@ -255,8 +266,10 @@ export function RisuPresetPanel({ compact = false, locked = false, onChanged }: 
                           }}
                           onBlur={event => {
                             pendingTextRef.current.delete(`${selected.id}:${varKey}`);
-                            const prevSaved = savedVarsRef.current.get(selected.id)?.[varKey] ?? '';
-                            if (event.target.value !== prevSaved) void updateVariable(varKey, event.target.value);
+                            const prevDispatched = dispatchedVarsRef.current.get(selected.id)?.[varKey]
+                              ?? savedVarsRef.current.get(selected.id)?.[varKey]
+                              ?? '';
+                            if (event.target.value !== prevDispatched) void updateVariable(varKey, event.target.value);
                           }}
                           placeholder={ctrl.label}
                         />

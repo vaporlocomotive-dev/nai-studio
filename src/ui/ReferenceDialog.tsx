@@ -145,7 +145,7 @@ export function ReferenceDialog({ project, state, effectiveSettings, refresh, on
       draftsRef.current = next;
       setDrafts(next);
     }
-  }, [project.revision, dirty]);
+  }, [project.revision]);
 
   const assetMap = useMemo(() => new Map(state.assets.map(a => [a.id, a])), [state.assets]);
   const folderNameMap = useMemo(() => new Map((state.folders ?? []).map(f => [f.id, f.name])), [state.folders]);
