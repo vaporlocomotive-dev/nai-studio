@@ -24,14 +24,16 @@ export const THEMES: readonly ThemeOption[] = [
 ];
 
 export function getInitialTheme(): ThemeId {
-  const saved = localStorage.getItem('nai-studio-theme') as ThemeId | null;
-  if (saved && THEMES.some(t => t.id === saved)) return saved;
+  try {
+    const saved = localStorage.getItem('nai-studio-theme') as ThemeId | null;
+    if (saved && THEMES.some(t => t.id === saved)) return saved;
+  } catch { /* ignore storage errors */ }
   return 'cool';
 }
 
 export function applyThemeToDocument(theme: ThemeId) {
   document.documentElement.dataset.theme = theme;
-  localStorage.setItem('nai-studio-theme', theme);
+  try { localStorage.setItem('nai-studio-theme', theme); } catch { /* ignore storage errors */ }
 }
 
 export function ThemePickerPanel({ current, onSelect }: {

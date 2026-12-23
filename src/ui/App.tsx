@@ -37,17 +37,25 @@ function isOlderVersion(candidate: string, current: string): boolean {
   return cand.bootId === cur.bootId && cand.num < cur.num;
 }
 
+function readStorage(key: string): string | null {
+  try { return localStorage.getItem(key); } catch { return null; }
+}
+
+function writeStorage(key: string, value: string): void {
+  try { localStorage.setItem(key, value); } catch { /* ignore storage errors */ }
+}
+
 export function App() {
   const [state, setState] = useState<StudioState | null>(null); const [connectionError, setConnectionError] = useState<string | null>(null);
-  const [selectedProjectId, setSelectedProjectId] = useState<string>(() => localStorage.getItem('nai-studio-project') || '');
-  const [selectedFolderId, setSelectedFolderId] = useState<string | null | undefined>(() => { const saved = localStorage.getItem('nai-studio-folder'); return saved === null ? undefined : saved === 'unfiled' ? null : saved; });
+  const [selectedProjectId, setSelectedProjectId] = useState<string>(() => readStorage('nai-studio-project') || '');
+  const [selectedFolderId, setSelectedFolderId] = useState<string | null | undefined>(() => { const saved = readStorage('nai-studio-folder'); return saved === null ? undefined : saved === 'unfiled' ? null : saved; });
   const [folderEditor, setFolderEditor] = useState<ProjectFolder | 'new' | null>(null);
   const [movingProject, setMovingProject] = useState<{ project: Project; wasSelected: boolean } | null>(null);
   const [exportScope, setExportScope] = useState<'current' | 'folder' | 'selected'>('current');
   const [selectedPresetId, setSelectedPresetId] = useState<string>(''); const [selectedAssets, setSelectedAssets] = useState<Set<string>>(new Set());
   const [selectedPresetIds, setSelectedPresetIds] = useState<string[]>([]);
   const [syncedPresetIds, setSyncedPresetIds] = useState<string[] | null>(null);
-  const [tileSize, setTileSize] = useState<'sm' | 'md' | 'lg'>(() => { const saved = localStorage.getItem('nai-studio-tile-size'); return saved === 'sm' || saved === 'lg' ? saved : 'md'; });
+  const [tileSize, setTileSize] = useState<'sm' | 'md' | 'lg'>(() => { const saved = readStorage('nai-studio-tile-size'); return saved === 'sm' || saved === 'lg' ? saved : 'md'; });
   const [theme, setTheme] = useState<ThemeId>(getInitialTheme);
   useEffect(() => { applyThemeToDocument(theme); }, [theme]);
   const [updateAlert, setUpdateAlert] = useState<(UpdateCheckResult & { zipAssetUrl?: string | null }) | null>(null);
@@ -144,12 +152,12 @@ export function App() {
     const scoped = state.projects.filter(item => (item.folderId ?? null) === selectedFolderId);
     if (!scoped.some(item => item.id === selectedProjectId)) setSelectedProjectId(scoped[0]?.id ?? '');
   }, [state, selectedProjectId, selectedFolderId]);
-  useEffect(() => { if (selectedFolderId !== undefined) localStorage.setItem('nai-studio-folder', selectedFolderId ?? 'unfiled'); }, [selectedFolderId]);
+  useEffect(() => { if (selectedFolderId !== undefined) writeStorage('nai-studio-folder', selectedFolderId ?? 'unfiled'); }, [selectedFolderId]);
   useEffect(() => {
     void api<UpdateCheckResult>('/api/update-check').then(info => { if (info.updateAvailable) setUpdateAlert(info); }).catch(() => {});
   }, []);
-  useEffect(() => { localStorage.setItem('nai-studio-tile-size', tileSize); }, [tileSize]);
-  useEffect(() => { if (selectedProjectId) localStorage.setItem('nai-studio-project', selectedProjectId); setSelectedPresetId(''); setSelectedAssets(new Set()); setSelectedPresetIds([]); setSyncedPresetIds(null); }, [selectedProjectId]);
+  useEffect(() => { writeStorage('nai-studio-tile-size', tileSize); }, [tileSize]);
+  useEffect(() => { if (selectedProjectId) writeStorage('nai-studio-project', selectedProjectId); setSelectedPresetId(''); setSelectedAssets(new Set()); setSelectedPresetIds([]); setSyncedPresetIds(null); }, [selectedProjectId]);
   const project = state?.projects.find(item => item.id === selectedProjectId && (selectedFolderId === undefined || (item.folderId ?? null) === selectedFolderId));
   const projectStyle = project?.stylePresetId ? state?.styles.find(s => s.id === project.stylePresetId) ?? null : null;
   const effectiveSettings: Settings | undefined = state ? (projectStyle ? { ...state.settings, ...(projectStyle.generation ?? {}), stylePrompt: projectStyle.stylePrompt, qualityPrompt: projectStyle.qualityPrompt, suffixPrompt: projectStyle.suffixPrompt, negativePrompt: projectStyle.negativePrompt } : state.settings) : undefined;
