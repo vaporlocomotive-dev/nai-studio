@@ -75,8 +75,8 @@ export function HistoryModal({ project, preset, assets, onClose, onEdit, refresh
             </div>
             <div className="button-row">
               <Button variant="primary" busy={task.busy} onClick={() => void adoptAsset(old)}><Check size={14} />이 이미지로 교체</Button>
-              <IconButton label="이 이미지 편집" onClick={() => { onClose(); onEdit(old); }}><Paintbrush size={15} /></IconButton>
-              <IconButton label="이전 이미지 삭제" onClick={() => void task.run(() => api(`/api/assets/${old.id}`, 'DELETE'))}><Trash2 size={15} /></IconButton>
+              <IconButton label="이 이미지 편집" disabled={task.busy} onClick={() => { onClose(); onEdit(old); }}><Paintbrush size={15} /></IconButton>
+              <IconButton label="이전 이미지 삭제" disabled={task.busy} onClick={() => void task.run(() => api(`/api/assets/${old.id}`, 'DELETE'))}><Trash2 size={15} /></IconButton>
             </div>
           </div>)}
         </div>}

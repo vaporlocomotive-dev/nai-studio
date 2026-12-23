@@ -103,7 +103,9 @@ async function pruneOldExports(exportDir: string, keep = 20) {
   }
   if (dirs.length <= keep) return;
   dirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const cutoff = Date.now() - 5 * 60 * 1000;
   for (const stale of dirs.slice(keep)) {
+    if (stale.mtimeMs > cutoff) continue;
     await rm(stale.fullPath, { recursive: true, force: true }).catch(() => {});
   }
 }
