@@ -1,10 +1,11 @@
+import { createHash } from 'node:crypto';
 import { closeSync, constants as fsConstants, lstatSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import type { UpdateCheckResult } from '../shared/types.js';
 import { assertNoSymlinkInSubpathSync, resolveInsideDir } from './path-safety.js';
 import { readSafeZip, validateArchiveEntryName } from './zip-safety.js';
 
-let cached: { repo: string; at: number; result: UpdateCheckResult & { zipAssetUrl?: string | null } } | null = null;
+let cached: { repo: string; at: number; result: UpdateCheckResult & { zipAssetUrl?: string | null; zipAssetDigest?: string | null } } | null = null;
 let updateApplyInProgress = false;
 const CACHE_TTL_MS = 15 * 60 * 1000;
 const ALLOWED_PREFIXES = ['dist/', 'src/', 'scripts/', 'dictionaries/', 'presets/'];
@@ -21,7 +22,7 @@ export function normalizeGithubRepo(raw?: string): string {
   return candidate;
 }
 
-const TRUSTED_GITHUB_DOWNLOAD_HOSTS = ['github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com'] as const;
+const TRUSTED_GITHUB_CDN_HOSTS = ['objects.githubusercontent.com', 'release-assets.githubusercontent.com'] as const;
 const MAX_REDIRECT_HOPS = 5;
 
 function assertTrustedGithubApiUrl(rawUrl: string): URL {
@@ -45,6 +46,28 @@ function assertTrustedGithubApiUrl(rawUrl: string): URL {
   return parsed;
 }
 
+export function assertTrustedGithubReleaseAssetUrl(rawUrl: string, repo: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error('신뢰할 수 없는 다운로드 주소입니다.');
+  }
+  const host = parsed.hostname.toLowerCase();
+  const expectedPrefix = `/${repo.toLowerCase()}/releases/download/`;
+  if (
+    parsed.protocol !== 'https:' ||
+    parsed.port !== '' ||
+    parsed.username ||
+    parsed.password ||
+    host !== 'github.com' ||
+    !parsed.pathname.toLowerCase().startsWith(expectedPrefix)
+  ) {
+    throw new Error('신뢰할 수 없는 다운로드 주소입니다.');
+  }
+  return parsed;
+}
+
 function assertTrustedGithubDownloadUrl(rawUrl: string): URL {
   let parsed: URL;
   try {
@@ -58,7 +81,7 @@ function assertTrustedGithubDownloadUrl(rawUrl: string): URL {
     parsed.port !== '' ||
     parsed.username ||
     parsed.password ||
-    !TRUSTED_GITHUB_DOWNLOAD_HOSTS.some(h => host === h || host.endsWith(`.${h}`))
+    !(host === 'github.com' || TRUSTED_GITHUB_CDN_HOSTS.some(h => host === h || host.endsWith(`.${h}`)))
   ) {
     throw new Error('신뢰할 수 없는 다운로드 주소입니다.');
   }
@@ -107,7 +130,7 @@ export function isNewerVersion(current: string, latest: string): boolean {
   return false;
 }
 
-export async function checkGithubUpdate(rootDir: string, configuredRepo?: string, force = false): Promise<UpdateCheckResult & { zipAssetUrl?: string | null }> {
+export async function checkGithubUpdate(rootDir: string, configuredRepo?: string, force = false): Promise<UpdateCheckResult & { zipAssetUrl?: string | null; zipAssetDigest?: string | null }> {
   let currentVersion = '0.3.0';
   let pkgRepo = '';
   try {
@@ -147,7 +170,7 @@ export async function checkGithubUpdate(rootDir: string, configuredRepo?: string
         return empty;
       }
       if (!res.ok) throw new Error(`GitHub 응답 오류 (${res.status})`);
-      const data = await res.json() as { tag_name?: string; html_url?: string; body?: string; published_at?: string; assets?: Array<{ name?: string; browser_download_url?: string }> };
+      const data = await res.json() as { tag_name?: string; html_url?: string; body?: string; published_at?: string; assets?: Array<{ name?: string; browser_download_url?: string; digest?: string }> };
       const latestVersion = (data.tag_name ?? '').replace(/^v/i, '') || null;
       const updateAvailable = latestVersion ? isNewerVersion(currentVersion, latestVersion) : false;
       const zipAsset = (data.assets ?? []).find(a => typeof a.name === 'string' && a.name.toLowerCase().endsWith('.zip') && typeof a.browser_download_url === 'string');
@@ -157,6 +180,7 @@ export async function checkGithubUpdate(rootDir: string, configuredRepo?: string
         releaseNotes: typeof data.body === 'string' ? data.body.slice(0, 4000) : null,
         publishedAt: data.published_at ?? null,
         zipAssetUrl: zipAsset?.browser_download_url ?? null,
+        zipAssetDigest: typeof zipAsset?.digest === 'string' ? zipAsset.digest : null,
       };
       cached = { repo, at: Date.now(), result };
       return result;
@@ -305,7 +329,7 @@ export async function applyGithubUpdate(rootDir: string, configuredRepo?: string
     const info = await checkGithubUpdate(rootDir, configuredRepo, true);
     if (!info.updateAvailable || !info.latestVersion) throw new Error('적용할 새 업데이트가 없습니다.');
     if (!info.zipAssetUrl) throw new Error('Release에 배포용 .zip 파일이 첨부되어 있지 않습니다. GitHub 페이지에서 직접 내려받아 주세요.');
-    const currentUrl = assertTrustedGithubDownloadUrl(info.zipAssetUrl);
+    const currentUrl = assertTrustedGithubReleaseAssetUrl(info.zipAssetUrl, info.repo);
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 30000);
@@ -327,6 +351,12 @@ export async function applyGithubUpdate(rootDir: string, configuredRepo?: string
       zipBuffer = await readLimitedBuffer(res, 30 * 1024 * 1024);
     } finally {
       clearTimeout(timer);
+    }
+
+    if (info.zipAssetDigest && /^sha256:[a-f0-9]{64}$/i.test(info.zipAssetDigest)) {
+      const expected = info.zipAssetDigest.slice(7).toLowerCase();
+      const actual = createHash('sha256').update(zipBuffer).digest('hex');
+      if (actual !== expected) throw new Error('업데이트 파일 무결성(SHA-256) 검증에 실패했습니다.');
     }
 
     const filesWritten = applyUpdateZipBuffer(zipBuffer, rootDir);

@@ -101,15 +101,15 @@ export function ModulesPanel({ state, refresh }: { state: StudioState; refresh: 
                 <span className={`tag ${mod.builtin ? 'accent' : ''}`}>{mod.builtin ? '내장' : '사용자'}</span>
               </div>
               <div className="module-card-controls">
-                <Button variant="ghost" onClick={() => startEdit(mod)}><Pencil size={14} />편집</Button>
+                <Button variant="ghost" disabled={task.busy} onClick={() => startEdit(mod)}><Pencil size={14} />편집</Button>
                 {mod.builtin
-                  ? <IconButton label={`${mod.name} 기본값 복원`} onClick={() => void task.run(() => api(`/api/modules/${mod.id}/reset`, 'POST', {}))}><RotateCcw size={15} /></IconButton>
-                  : <IconButton label={`${mod.name} 삭제`} onClick={() => void task.run(() => api(`/api/modules/${mod.id}`, 'DELETE'))}><Trash2 size={15} /></IconButton>}
+                  ? <IconButton label={`${mod.name} 기본값 복원`} disabled={task.busy} onClick={() => void task.run(() => api(`/api/modules/${mod.id}/reset`, 'POST', {}))}><RotateCcw size={15} /></IconButton>
+                  : <IconButton label={`${mod.name} 삭제`} disabled={task.busy} onClick={() => void task.run(() => api(`/api/modules/${mod.id}`, 'DELETE'))}><Trash2 size={15} /></IconButton>}
               </div>
             </div>
             {mod.description && <p className="module-card-desc">{mod.description}</p>}
             <pre className="module-card-preview">{mod.content.length > 260 ? `${mod.content.slice(0, 260)}…` : mod.content}</pre>
-            <Toggle label={mod.enabled ? 'ON · AI가 필요할 때 이 모듈을 읽을 수 있어요' : 'OFF · 숨김 및 읽기 차단 (AI가 볼 수 없음)'} checked={mod.enabled} onChange={enabled => void task.run(() => api(`/api/modules/${mod.id}`, 'PATCH', { enabled }))} />
+            <Toggle label={mod.enabled ? 'ON · AI가 필요할 때 이 모듈을 읽을 수 있어요' : 'OFF · 숨김 및 읽기 차단 (AI가 볼 수 없음)'} disabled={task.busy} checked={mod.enabled} onChange={enabled => void task.run(() => api(`/api/modules/${mod.id}`, 'PATCH', { enabled }))} />
           </>}
         </div>;
       })}

@@ -13,7 +13,7 @@ import { parseImport } from './imports.js';
 import { createExport } from './exports.js';
 import { compileCharacterTags, designSourceFingerprint, designStatus, IDENTITY_PARTS, promptContextFingerprint, sourceSheetHash } from './design.js';
 import { validatePromptPlan } from './prompt-policy.js';
-import { ALLOWED_IMAGE_EXTENSIONS, UUID_PATTERN, resolveInsideDir } from './path-safety.js';
+import { ALLOWED_IMAGE_EXTENSIONS, UUID_PATTERN, assertRealFileInsideDir, resolveInsideDir } from './path-safety.js';
 
 export class StudioError extends Error { constructor(message: string, readonly status = 400) { super(message); } }
 export function pickStyleGeneration(source?: Partial<Settings>): Partial<StyleGenerationSettings> {
@@ -963,7 +963,13 @@ export class Studio {
       return [{asset,project,preset,filePath:this.assetPath(asset.id)}];
     }));
     if(!items.length)throw new StudioError('내보낼 현재 이미지가 없습니다.');
-    return createExport(items,{quality:settings.exportQuality,maxSide:settings.exportMaxSide,...options},this.store.exportsDir);
+    const verifiedItems = await Promise.all(items.map(async item => ({
+      ...item,
+      filePath: await assertRealFileInsideDir(this.store.assetsDir, item.filePath).catch(() => {
+        throw new StudioError('허용되지 않은 에셋 파일 경로입니다.', 403);
+      }),
+    })));
+    return createExport(verifiedItems,{quality:settings.exportQuality,maxSide:settings.exportMaxSide,...options},this.store.exportsDir);
   }
   async exportFolderBundle(folderId: string | null) {
     const folder = folderId ? this.folder(folderId) : null;
