@@ -107,10 +107,17 @@ async function readLocalImage(filename: string, maxBytes = MAX_FILE_BYTES, studi
   if (isDisallowedLocalPath(realPath) || !/\.(png|jpe?g|webp)$/i.test(realPath)) {
     throw new StudioError('PNG, JPEG, WebP 이미지 파일만 가져올 수 있습니다.');
   }
+  const expectedStat = await lstat(realPath);
+  if (expectedStat.isSymbolicLink() || !expectedStat.isFile()) {
+    throw new StudioError('32MB 이하의 일반 이미지 파일만 가져올 수 있습니다.');
+  }
   const file = await open(realPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
   try {
     const info = await file.stat();
-    if (!info.isFile() || info.size === 0 || info.size > maxBytes) throw new StudioError('32MB 이하의 일반 이미지 파일만 가져올 수 있습니다.');
+    if (!info.isFile() || info.dev !== expectedStat.dev || info.ino !== expectedStat.ino) {
+      throw new StudioError('이미지 파일이 읽는 도중 변경되었습니다. 다시 시도하세요.', 409);
+    }
+    if (info.size === 0 || info.size > maxBytes) throw new StudioError('32MB 이하의 일반 이미지 파일만 가져올 수 있습니다.');
     // Read a bounded amount even if the file grows after stat().
     const buffer = Buffer.alloc(info.size);
     let offset = 0;

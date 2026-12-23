@@ -164,7 +164,8 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   app.use(express.json({limit:'12mb'}));
   app.get('/api/health',(_req,res)=>res.json({ok:true,name:'Nyoru Studio',version:PKG_VERSION}));
   app.get('/api/session',(_req,res)=>res.json({csrfToken:csrf}));
-  app.use('/api',(req,res,next)=>{if(['GET','HEAD','OPTIONS'].includes(req.method))return next();if(!sameSecret(req.get('x-studio-csrf')??'',csrf)){res.setHeader('X-Studio-Csrf-Error','1');return res.status(403).json({error:'화면 연결이 만료되었습니다. 새로고침해 주세요.'});}next();});
+  let restoreInProgress=false;
+  app.use('/api',(req,res,next)=>{if(['GET','HEAD','OPTIONS'].includes(req.method))return next();if(!sameSecret(req.get('x-studio-csrf')??'',csrf)){res.setHeader('X-Studio-Csrf-Error','1');return res.status(403).json({error:'화면 연결이 만료되었습니다. 새로고침해 주세요.'});}if(restoreInProgress&&req.path!=='/backup/restore')return res.status(409).json({error:'백업 복원이 진행 중입니다. 복원이 끝난 뒤 다시 시도해 주세요.'});next();});
   app.get('/api/state',(req,res)=>{
     const ver=`${bootId}:${studio.store.stateVersion}`;
     res.setHeader('X-Studio-State-Version',ver);
@@ -324,7 +325,6 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
     res.download(realZipPath,'NAI-Studio-assets.zip');
   });
   // Browser-only full studio backup & restore endpoints (never exposed via MCP or /automation)
-  let restoreInProgress=false;
   app.post('/api/backup/export',async(req,res)=>{
     const spec=z.object({includeSecrets:z.boolean().optional(),includeHistoryAssets:z.boolean().optional(),theme:z.string().max(40).optional()}).strict().parse(req.body??{});
     const stamp=new Date().toISOString().slice(0,10);
@@ -433,6 +433,7 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
     const authHeader=req.get('authorization')??'';
     const match=/^Bearer ([^\s]+)$/.exec(authHeader);
     if(!match||!sameSecret(match[1]!,automationToken))return res.status(403).json({error:'MCP 연결 인증이 필요합니다.'});
+    if(restoreInProgress)return res.status(409).json({error:'백업 복원이 진행 중입니다. 복원이 끝난 뒤 다시 시도해 주세요.'});
     res.json(await runAutomation(studio,String(req.params.tool),req.body,llmAgent));
   });
   app.use('/api',(_req,res)=>res.status(404).json({error:'요청한 API 경로를 찾을 수 없습니다.'}));
@@ -523,17 +524,33 @@ export async function runAutomation(studio:Studio,tool:string,args:unknown,llmAg
   }
 }
 
-function acquireServerLock(dir:string){
-  mkdirSync(dir,{recursive:true});const file=path.join(dir,'server.lock'),value=JSON.stringify({pid:process.pid,instance:randomBytes(16).toString('hex')});
-  if(existsSync(file)){
-    let alive=true;
-    // Container restarts can reuse the same PID (e.g. PID 1) after SIGKILL.
-    try{const pid=JSON.parse(readFileSync(file,'utf8')).pid;if(!Number.isInteger(pid)||pid<1)throw new Error('invalid');if(pid===process.pid)alive=false;else try{process.kill(pid,0);}catch(error){alive=(error as NodeJS.ErrnoException).code!=='ESRCH';}}
-    catch{alive=Date.now()-statSync(file).mtimeMs<30000;}
-    if(alive)throw new Error('같은 데이터 폴더의 Nyoru Studio가 이미 실행 중입니다.');
-    try{unlinkSync(file);}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
+export function acquireServerLock(dir:string){
+  mkdirSync(dir,{recursive:true});const file=path.join(dir,'server.lock'),reclaim=path.join(dir,'server.lock.reclaim'),value=JSON.stringify({pid:process.pid,instance:randomBytes(16).toString('hex')});
+  const isLockAlive=()=>{
+    try{const pid=JSON.parse(readFileSync(file,'utf8')).pid;if(!Number.isInteger(pid)||pid<1)throw new Error('invalid');if(pid===process.pid)return false;try{process.kill(pid,0);return true;}catch(error){return (error as NodeJS.ErrnoException).code!=='ESRCH';}}
+    catch{try{return Date.now()-statSync(file).mtimeMs<30000;}catch{return false;}}
+  };
+  try{
+    writeFileSync(file,value,{flag:'wx'});
+  }catch(err){
+    if((err as NodeJS.ErrnoException).code!=='EEXIST')throw err;
+    if(isLockAlive())throw new Error('같은 데이터 폴더의 Nyoru Studio가 이미 실행 중입니다.');
+    try{writeFileSync(reclaim,value,{flag:'wx'});}
+    catch(reclaimErr){
+      if((reclaimErr as NodeJS.ErrnoException).code==='EEXIST')throw new Error('같은 데이터 폴더의 Nyoru Studio가 이미 실행 중입니다.');
+      throw reclaimErr;
+    }
+    try{
+      if(existsSync(file)&&isLockAlive())throw new Error('같은 데이터 폴더의 Nyoru Studio가 이미 실행 중입니다.');
+      try{unlinkSync(file);}catch(unlinkErr){if((unlinkErr as NodeJS.ErrnoException).code!=='ENOENT')throw unlinkErr;}
+      writeFileSync(file,value,{flag:'wx'});
+    }catch(lockErr){
+      if((lockErr as NodeJS.ErrnoException).code==='EEXIST')throw new Error('같은 데이터 폴더의 Nyoru Studio가 이미 실행 중입니다.');
+      throw lockErr;
+    }finally{
+      try{unlinkSync(reclaim);}catch{}
+    }
   }
-  writeFileSync(file,value,{flag:'wx'});
   return ()=>{try{if(readFileSync(file,'utf8')===value)unlinkSync(file);}catch{}};
 }
 export async function startServer(){

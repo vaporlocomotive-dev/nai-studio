@@ -62,7 +62,10 @@ test('replace restore aborts an in-flight generation signal even after clearForR
     generate: async ({ signal }) => {
       capturedSignal = signal;
       genStarted();
-      await genGate;
+      await Promise.race([
+        genGate,
+        new Promise<void>(resolve => signal?.addEventListener('abort', () => resolve(), { once: true })),
+      ]);
       if (signal?.aborted) throw new Error('aborted');
       return { buffer: png, mime: 'image/png' };
     },

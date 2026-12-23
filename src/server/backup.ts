@@ -894,9 +894,11 @@ export async function restoreStudioBackup(
       preparedAssets.push({ asset: restoredAsset, isReuse: false });
     }
 
-    // Phase 2: Pause background queue / active runs, move staged assets, and commit atomically in SQLite.
+    // Phase 2: Pause background queue / active runs, drain in-flight tick(), move staged assets, and commit atomically in SQLite.
     const wasPaused = store.paused;
     studio.pause();
+    if (options.mode === 'replace') studio.abortActive();
+    await studio.waitUntilIdle();
 
     const applySecrets = Boolean(manifest.includesSecrets && options.restoreSecrets !== false);
     const applySettings = options.mode === 'replace' || options.applySettings !== false;
