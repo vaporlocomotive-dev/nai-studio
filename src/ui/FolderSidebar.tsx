@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, Folder, FolderOpen, LoaderCircle, MoreHorizontal, UserRound } from 'lucide-react';
 import type { ProjectFolder, StudioState } from '../shared/types';
 import type { ProjectMenuPosition } from './ProjectContextMenu';
@@ -12,10 +12,25 @@ export function FolderSidebar({ state, search, selectedFolderId, selectedProject
   const [collapsed, setCollapsed] = useState<Set<string>>(() => {
     try { return new Set(JSON.parse(localStorage.getItem('nai-studio-collapsed-folders') || '[]') as string[]); } catch { return new Set(); }
   });
-  useEffect(() => { setCollapsed(current => { const next = new Set(current); next.delete(selectedFolderId ?? 'unfiled'); return next; }); }, [selectedFolderId]);
+  const prevSelectedRef = useRef(selectedFolderId);
+  const manuallyToggledRef = useRef(new Set<string>());
+  useEffect(() => {
+    const prev = prevSelectedRef.current;
+    prevSelectedRef.current = selectedFolderId;
+    if (selectedFolderId === undefined || prev === selectedFolderId) return;
+    const key = selectedFolderId ?? 'unfiled';
+    setCollapsed(current => {
+      if (!current.has(key)) return current;
+      if (prev === undefined && manuallyToggledRef.current.has(key)) return current;
+      const next = new Set(current);
+      next.delete(key);
+      return next;
+    });
+  }, [selectedFolderId]);
   const query = search.trim().toLocaleLowerCase();
   const groups = [...(state.folders ?? []).map(folder => ({ id: folder.id as string | null, name: folder.name, folder })), { id: null, name: '미분류', folder: undefined }];
   function toggle(key: string) {
+    manuallyToggledRef.current.add(key);
     setCollapsed(current => { const next = new Set(current); if (next.has(key)) next.delete(key); else next.add(key); try { localStorage.setItem('nai-studio-collapsed-folders', JSON.stringify([...next])); } catch { /* ignore quota */ } return next; });
   }
   let shown = 0;

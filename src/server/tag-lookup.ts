@@ -162,18 +162,16 @@ function resolveDictPath(filename: string, dataDir?: string): string | null {
 
 function loadLocalDict(filename: string, label: string, dataDir?: string): LocalDict {
   const resolved = resolveDictPath(filename, dataDir);
-  const cacheKey = resolved ?? `missing:${filename}:${dataDir ?? ''}`;
-  const cached = localDictCache.get(cacheKey);
+  if (!resolved) {
+    return { exact: new Map<string, LocalDictEntry>(), entries: [], wordIndex: new Map<string, number[]>() };
+  }
+  const cached = localDictCache.get(resolved);
   if (cached) return cached;
 
   const exact = new Map<string, LocalDictEntry>();
   const entries: LocalDictEntry[] = [];
   const wordIndex = new Map<string, number[]>();
-  if (!resolved) {
-    const empty: LocalDict = { exact, entries, wordIndex };
-    localDictCache.set(cacheKey, empty);
-    return empty;
-  }
+  const cacheKey = resolved;
   let loaded = false;
   try {
     const buf = readFileSync(resolved);
@@ -297,8 +295,12 @@ export async function lookupPromptTags(input: { tags: string[] }, fetcher: typeo
       continue;
     }
     const saved = cache.get(name);
-    if (saved && saved.expires > Date.now()) result.set(name, saved.value);
-    else pending.add(name);
+    if (saved && saved.expires > Date.now()) {
+      const relatedE621Tags = hasLocalE6 && saved.value.status !== 'danbooru' && saved.value.status !== 'alias'
+        ? findLocalRelated(localE6, saved.value.canonicalNAI, 5)
+        : undefined;
+      result.set(name, relatedE621Tags ? { ...saved.value, relatedE621Tags } : saved.value);
+    } else pending.add(name);
   }
   if (pending.size) {
     const names = [...pending].map(remoteName); const signal = AbortSignal.timeout(8000);
@@ -326,12 +328,10 @@ export async function lookupPromptTags(input: { tags: string[] }, fetcher: typeo
       const unavailable = (!row && tagResponse.status === 'rejected') || (!!alias && !row && targetFailed);
       const status: PromptTagStatus = unavailable ? 'unavailable' : row && row.post_count > 0 && !row.is_deprecated ? (alias ? 'alias' : 'danbooru') : 'unverified';
       const meaning = hint(canonical);
-      const relatedE621Tags = hasLocalE6 && status !== 'danbooru' && status !== 'alias' ? findLocalRelated(localE6, canonical, 5) : undefined;
-      const evidence: CachedEvidence = {
+      const baseEvidence: CachedEvidence = {
         canonicalNAI: canonical, status, ...meaning, wikiURL: wikiURL(canonical), sourceURL: tagURL(canonical),
         ...(row ? { postCount: row.post_count, deprecated: row.is_deprecated } : {}),
         ...(alias && source ? { inputDeprecated: source.is_deprecated } : {}),
-        ...(relatedE621Tags ? { relatedE621Tags } : {}),
         warning: combineWarnings(meaning.warning,
           unavailable ? '태그 서비스 조회에 실패했다. 로컬 의미 안내만 참고하고 검증 완료로 취급하지 않는다.' : undefined,
           !row && !unavailable ? '현재 조회에서 활성 태그 근거를 확인하지 못했다. NovelAI에서 무효라는 뜻은 아니다.' : undefined,
@@ -340,9 +340,10 @@ export async function lookupPromptTags(input: { tags: string[] }, fetcher: typeo
           aliasResponse.status === 'rejected' ? '별칭 조회에 실패해 현재 이름의 근거만 확인했다.' : undefined,
           alias ? `활성 Danbooru 별칭 ${name} → ${canonical}를 확인했다. NAI 모델별 이해도는 별도 확인이 필요하다.` : undefined),
       };
-      result.set(name, evidence);
+      const relatedE621Tags = hasLocalE6 && status !== 'danbooru' && status !== 'alias' ? findLocalRelated(localE6, canonical, 5) : undefined;
+      result.set(name, relatedE621Tags ? { ...baseEvidence, relatedE621Tags } : baseEvidence);
       if (cache.size >= CACHE_LIMIT) cache.delete(cache.keys().next().value!);
-      cache.set(name, { expires: Date.now() + (unavailable || aliasResponse.status === 'rejected' ? 30_000 : 6 * 60 * 60 * 1000), value: evidence });
+      cache.set(name, { expires: Date.now() + (unavailable || aliasResponse.status === 'rejected' ? 30_000 : 6 * 60 * 60 * 1000), value: baseEvidence });
     }
   }
   const activeDictLabels = [hasLocalDb ? 'Danbooru 오프라인(19만)' : null, hasLocalE6 ? 'E621 수인·퍼리 오프라인(14.8만)' : null].filter(Boolean);
