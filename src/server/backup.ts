@@ -1235,6 +1235,7 @@ export async function restoreStudioBackup(
     if (options.mode === 'merge' && !wasPaused) studio.resume();
 
     if (options.mode === 'replace') {
+      studio.abortActive();
       studio.clearJobs({ scope: 'active' });
       options.llmAgent?.resetForReplace(studio);
     }
