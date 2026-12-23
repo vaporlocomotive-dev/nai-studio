@@ -52,7 +52,7 @@ export function AssetBoard({ project, presets, state, inspectedId, tileSize = 'm
     setSelected(next);
   }, [syncedPresetIds, displayedKey]);
   useEffect(() => { onSelection.current(assetSelectionKey ? assetSelectionKey.split(',') : []); }, [assetSelectionKey]);
-  useEffect(() => () => { onSelection.current([]); }, []);
+  useEffect(() => () => { onSelection.current([]); onPresetSel.current?.([]); }, []);
   useEffect(() => {
     const allowed = new Set(displayedIds), next = new Set([...selection.current].filter(id => allowed.has(id)));
     if (next.size !== selection.current.size) updateSelection(next);

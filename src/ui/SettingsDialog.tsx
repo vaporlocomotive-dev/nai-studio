@@ -15,31 +15,77 @@ const models = [['v4.5-full', 'V4.5 Full'], ['v4.5-curated', 'V4.5 Curated'], ['
 export function SettingsDialog({ state, theme, onSelectTheme, onClose, refresh, initialTab = 'prompts' }: { state: StudioState; theme: ThemeId; onSelectTheme: (theme: ThemeId) => void; onClose: () => void; refresh: () => Promise<void>; initialTab?: Tab }) {
   const [tab, setTab] = useState<Tab>(initialTab);
   const [draft, setDraft] = useState<Settings>(() => ({ ...state.settings }));
+  const [dirtyKeys, setDirtyKeys] = useState<Set<keyof Settings>>(() => new Set());
   const [saved, setSaved] = useState(false);
+  const draftRef = useRef(draft); draftRef.current = draft;
+  const dirtyKeysRef = useRef(dirtyKeys); dirtyKeysRef.current = dirtyKeys;
+  useEffect(() => {
+    setDraft(current => {
+      let next = current;
+      for (const key of Object.keys(state.settings) as Array<keyof Settings>) {
+        if (dirtyKeysRef.current.has(key)) continue;
+        if (!Object.is(current[key], state.settings[key])) {
+          if (next === current) next = { ...current };
+          (next as unknown as Record<string, unknown>)[key] = state.settings[key];
+        }
+      }
+      return next;
+    });
+  }, [state.settings, dirtyKeys]);
   const [styleName, setStyleName] = useState('');
   const [askRefAnlas, setAskRefAnlas] = useState(() => !isSkipReferenceAnlasConfirm());
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [backupBusy, setBackupBusy] = useState(false);
   const task = useTask(refresh);
-  const safeClose = () => { if (!backupBusy) onClose(); };
+  const safeClose = () => {
+    if (backupBusy) return;
+    if (dirtyKeys.size > 0 && !window.confirm('저장하지 않은 설정 변경사항이 있습니다. 저장하지 않고 닫을까요?')) return;
+    onClose();
+  };
   const change = <K extends keyof Settings>(key: K, value: Settings[K]) => {
     setSaved(false);
-    setDraft(current => {
-      const next = { ...current, [key]: value };
-      if (key === 'model') {
-        const nextModel = value as Settings['model'];
-        if (nextModel.startsWith('v5')) {
-          if (next.guidance > 10) next.guidance = 10;
-          if (next.sampler === 'ddim_v3') next.sampler = 'k_euler_ancestral';
-        } else {
-          if (next.background === 'transparent') next.background = 'white';
-        }
+    const next = { ...draftRef.current, [key]: value };
+    const changedKeys: Array<keyof Settings> = [key];
+    if (key === 'model') {
+      const nextModel = value as Settings['model'];
+      if (nextModel.startsWith('v5')) {
+        if (next.guidance > 10) { next.guidance = 10; changedKeys.push('guidance'); }
+        if (next.sampler === 'ddim_v3') { next.sampler = 'k_euler_ancestral'; changedKeys.push('sampler'); }
+      } else if (next.background === 'transparent') {
+        next.background = 'white'; changedKeys.push('background');
       }
-      return next;
+    }
+    draftRef.current = next;
+    setDraft(next);
+    setDirtyKeys(prev => {
+      const updated = new Set(prev);
+      for (const changedKey of changedKeys) updated.add(changedKey);
+      return updated;
     });
   };
-  const mergedDraft = () => ({ ...draft, allowMcpAgentCall: state.settings.allowMcpAgentCall, agentSystemPrompt: state.settings.agentSystemPrompt });
+  const mergedDraft = () => ({ ...draftRef.current, allowMcpAgentCall: state.settings.allowMcpAgentCall, agentSystemPrompt: state.settings.agentSystemPrompt });
+  const buildDirtyPatch = (keys: Set<keyof Settings> = dirtyKeysRef.current) => {
+    const patch: Partial<Settings> = {};
+    for (const key of keys) (patch as unknown as Record<string, unknown>)[key] = draftRef.current[key];
+    return patch;
+  };
+  async function persistDirtySettings() {
+    const keys = new Set(dirtyKeysRef.current);
+    const submitted = draftRef.current;
+    const patch = buildDirtyPatch(keys);
+    if (Object.keys(patch).length > 0) await api('/api/settings', 'POST', patch);
+    if (draftRef.current === submitted) {
+      setDirtyKeys(new Set());
+      setSaved(true);
+    } else {
+      setDirtyKeys(prev => {
+        const updated = new Set(prev);
+        for (const key of keys) if (Object.is(draftRef.current[key], submitted[key])) updated.delete(key);
+        return updated;
+      });
+    }
+  }
   const number = (key: keyof Settings, label: string, min: number, max?: number, step = 1, hint?: string) => (
     <Field label={label} hint={hint}>
       <input
@@ -57,7 +103,7 @@ export function SettingsDialog({ state, theme, onSelectTheme, onClose, refresh, 
       />
     </Field>
   );
-  return <Dialog className="settings-dialog" title="스튜디오 설정" onClose={safeClose} footer={tab === 'prompts' || tab === 'generation' ? <><span className="save-indicator">{saved && <><Check size={15} /> 저장됨</>}</span><Button onClick={safeClose}>닫기</Button><Button variant="primary" busy={task.busy} onClick={() => void task.run(async () => { await api('/api/settings', 'POST', mergedDraft()); setSaved(true); })}>설정 저장</Button></> : tab === 'theme' || tab === 'backup' ? <Button variant="primary" disabled={backupBusy} onClick={safeClose}>닫기</Button> : undefined}>
+  return <Dialog className="settings-dialog" title="스튜디오 설정" onClose={safeClose} footer={tab === 'prompts' || tab === 'generation' ? <><span className="save-indicator">{saved && <><Check size={15} /> 저장됨</>}</span><Button onClick={safeClose}>닫기</Button><Button variant="primary" busy={task.busy} onClick={() => void task.run(persistDirtySettings)}>설정 저장</Button></> : tab === 'theme' || tab === 'backup' ? <Button variant="primary" disabled={backupBusy} onClick={safeClose}>닫기</Button> : undefined}>
     <div className="settings-tabs" role="tablist" aria-label="설정 분류">{([
       ['prompts', '화풍·퀄리티', LockKeyhole], ['generation', '생성 설정', SlidersHorizontal], ['theme', '테마', Palette], ['modules', '모듈·가이드북', BookOpen], ['llm', '내장 AI API', Bot], ['accounts', 'NAI 계정', KeyRound], ['integration', 'AI 연동', Cable], ['backup', '백업·복원', Archive],
     ] as const).map(([key, label, Icon]) => <button key={key} role="tab" aria-selected={tab === key} disabled={backupBusy && key !== 'backup'} className={tab === key ? 'active' : ''} onClick={() => setTab(key)}><Icon size={16} />{label}</button>)}</div>
@@ -80,7 +126,7 @@ export function SettingsDialog({ state, theme, onSelectTheme, onClose, refresh, 
       <Field label="마지막에 붙일 공통 프롬프트"><textarea rows={3} value={draft.suffixPrompt} onChange={event => change('suffixPrompt', event.target.value)} spellCheck={false} /></Field>
       <Field label="공통 네거티브 프롬프트"><textarea rows={3} value={draft.negativePrompt} onChange={event => change('negativePrompt', event.target.value)} spellCheck={false} /></Field>
       <Toggle label="기본 품질 태그 추가" hint="켜면 best quality, amazing quality, very aesthetic을 명시적으로 추가해요." checked={draft.addQualityTags} onChange={value => change('addQualityTags', value)} />
-      <section className="form-section"><h3>화풍·생성 통합 프리셋 보관함</h3><div className="style-save-row"><Field label="현재 화풍 + 생성 설정을 함께 저장할 이름"><input value={styleName} onChange={event => setStyleName(event.target.value)} placeholder="프리셋 이름 (화풍·모델·해상도·스텝 등 함께 저장)" /></Field><Button disabled={!styleName.trim()} busy={task.busy} onClick={() => void task.run(async () => { const payload = mergedDraft(); const generation = { model: payload.model, framing: payload.framing, background: payload.background, ...(payload.backgroundPrompt !== undefined ? { backgroundPrompt: payload.backgroundPrompt } : {}), width: payload.width, height: payload.height, steps: payload.steps, guidance: payload.guidance, cfgRescale: payload.cfgRescale, sampler: payload.sampler, seed: payload.seed, addQualityTags: payload.addQualityTags }; await api('/api/settings', 'POST', payload); await api('/api/styles', 'POST', { name: styleName.trim(), stylePrompt: payload.stylePrompt, qualityPrompt: payload.qualityPrompt, suffixPrompt: payload.suffixPrompt, negativePrompt: payload.negativePrompt, generation }); setStyleName(''); setSaved(true); })}><Plus size={15} />보관</Button></div>{state.styles.map(style => { const gen = style.generation; const summary = gen?.model ? `${gen.model.replace('v', 'V').replace('-', ' ')}${gen.width && gen.height ? ` · ${gen.width}×${gen.height}` : ''}${gen.steps ? ` · Steps ${gen.steps}` : ''}${gen.guidance != null ? ` · CFG ${gen.guidance}` : ''}${gen.cfgRescale ? ` · Rescale ${gen.cfgRescale}` : ''}` : (style.source || '화풍 전용 프리셋'); return <div className="compact-row" key={style.id}><span><strong>{style.name}</strong><small>{summary}</small></span><Button busy={task.busy} onClick={() => void task.run(async () => { const applied = await api<Settings>(`/api/styles/${style.id}/apply`, 'POST', {}); setDraft(applied); setSaved(true); })}>적용·저장</Button><IconButton label={`${style.name} 화풍 프리셋 삭제`} onClick={() => void task.run(() => api(`/api/styles/${style.id}`, 'DELETE'))}><Trash2 size={15} /></IconButton></div>; })}<p className="field-hint">‘보관’하면 현재 화풍 프롬프트와 생성 설정(모델·배경·추천 해상도·Steps·CFG·스케일링·Sampler 등)이 한 세트로 묶여 저장되고, ‘적용·저장’을 누르면 둘 다 즉시 반영돼요.</p></section>
+      <section className="form-section"><h3>화풍·생성 통합 프리셋 보관함</h3><div className="style-save-row"><Field label="현재 화풍 + 생성 설정을 함께 저장할 이름"><input value={styleName} onChange={event => setStyleName(event.target.value)} placeholder="프리셋 이름 (화풍·모델·해상도·스텝 등 함께 저장)" /></Field><Button disabled={!styleName.trim()} busy={task.busy} onClick={() => void task.run(async () => { const payload = mergedDraft(); const generation = { model: payload.model, framing: payload.framing, background: payload.background, ...(payload.backgroundPrompt !== undefined ? { backgroundPrompt: payload.backgroundPrompt } : {}), width: payload.width, height: payload.height, steps: payload.steps, guidance: payload.guidance, cfgRescale: payload.cfgRescale, sampler: payload.sampler, seed: payload.seed, addQualityTags: payload.addQualityTags }; await persistDirtySettings(); await api('/api/styles', 'POST', { name: styleName.trim(), stylePrompt: payload.stylePrompt, qualityPrompt: payload.qualityPrompt, suffixPrompt: payload.suffixPrompt, negativePrompt: payload.negativePrompt, generation }); setStyleName(''); })}><Plus size={15} />보관</Button></div>{state.styles.map(style => { const gen = style.generation; const summary = gen?.model ? `${gen.model.replace('v', 'V').replace('-', ' ')}${gen.width && gen.height ? ` · ${gen.width}×${gen.height}` : ''}${gen.steps ? ` · Steps ${gen.steps}` : ''}${gen.guidance != null ? ` · CFG ${gen.guidance}` : ''}${gen.cfgRescale ? ` · Rescale ${gen.cfgRescale}` : ''}` : (style.source || '화풍 전용 프리셋'); return <div className="compact-row" key={style.id}><span><strong>{style.name}</strong><small>{summary}</small></span><Button busy={task.busy} onClick={() => void task.run(async () => { const applied = await api<Settings>(`/api/styles/${style.id}/apply`, 'POST', {}); draftRef.current = applied; setDraft(applied); setDirtyKeys(new Set()); setSaved(true); })}>적용·저장</Button><IconButton label={`${style.name} 화풍 프리셋 삭제`} onClick={() => void task.run(() => api(`/api/styles/${style.id}`, 'DELETE'))}><Trash2 size={15} /></IconButton></div>; })}<p className="field-hint">‘보관’하면 현재 화풍 프롬프트와 생성 설정(모델·배경·추천 해상도·Steps·CFG·스케일링·Sampler 등)이 한 세트로 묶여 저장되고, ‘적용·저장’을 누르면 둘 다 즉시 반영돼요.</p></section>
     </div>}
     {tab === 'generation' && <div className="settings-content">
       <div className="form-grid"><Field label="생성 모델"><select value={draft.model} onChange={event => change('model', event.target.value as Settings['model'])}>{models.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></Field><Field label="배경" hint={!draft.model.startsWith('v5') && draft.background === 'transparent' ? 'V4.5에서는 투명 이외의 배경을 선택해 주세요.' : draft.background === 'ai' ? 'AI가 각 감정 프리셋의 분위기에 맞는 배경 색상·배경 태그를 개별적으로 프롬프트에 추가해요.' : draft.background === 'custom' ? '아래에 입력한 배경 태그를 모든 프리셋에 공통으로 붙여요.' : undefined}><select value={draft.background} onChange={event => change('background', event.target.value as Settings['background'])}><option value="white">하양 (흰 배경)</option><option value="transparent" disabled={!draft.model.startsWith('v5')}>투명 배경 · V5</option><option value="custom">사용자 지정 (직접 태그 입력)</option><option value="ai">AI 지정 (프리셋별 배경·색상 자동 추가)</option></select></Field></div>
@@ -107,7 +153,7 @@ export function SettingsDialog({ state, theme, onSelectTheme, onClose, refresh, 
     {tab === 'llm' && <LlmSettingsPanel state={state} refresh={refresh} />}
     {tab === 'accounts' && <AccountsPanel state={state} refresh={refresh} />}
     {tab === 'integration' && <IntegrationPanel />}
-    {tab === 'backup' && <BackupPanel state={state} theme={theme} onSelectTheme={onSelectTheme} refresh={refresh} onBusyChange={setBackupBusy} onSettingsRestored={next => { setDraft({ ...next }); setSaved(false); }} />}
+    {tab === 'backup' && <BackupPanel state={state} theme={theme} onSelectTheme={onSelectTheme} refresh={refresh} onBusyChange={setBackupBusy} onSettingsRestored={next => { draftRef.current = { ...next }; setDraft({ ...next }); setDirtyKeys(new Set()); setSaved(false); }} />}
   </Dialog>;
 }
 

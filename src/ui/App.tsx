@@ -58,6 +58,33 @@ export function App() {
   const [projectMenu, setProjectMenu] = useState<ProjectMenuPosition | null>(null);
   const [search, setSearch] = useState(''); const [filter, setFilter] = useState<'all' | 'ready' | 'empty' | 'new'>('all');
   const [sidebarOpen, setSidebarOpen] = useState(false); const [inspectorOpen, setInspectorOpen] = useState(() => window.matchMedia('(min-width: 80rem)').matches);
+  const sidebarRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (!sidebarOpen) return;
+    const sidebar = sidebarRef.current;
+    if (!sidebar) return;
+    const firstFocusable = () => sidebar.querySelector<HTMLElement>('.sidebar-close')
+      ?? [...sidebar.querySelectorAll<HTMLElement>('button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')]
+        .find(element => element.getClientRects().length > 0);
+    firstFocusable()?.focus({ preventScroll: true });
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (document.querySelector('dialog[open]')) return;
+      if (event.key === 'Escape') { event.preventDefault(); setSidebarOpen(false); return; }
+      if (event.key !== 'Tab') return;
+      const focusables = [...sidebar.querySelectorAll<HTMLElement>('button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')]
+        .filter(element => element.getClientRects().length > 0);
+      if (!focusables.length) return;
+      const first = focusables[0]!; const last = focusables[focusables.length - 1]!;
+      if (event.shiftKey && (document.activeElement === first || !sidebar.contains(document.activeElement))) { event.preventDefault(); last.focus(); }
+      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      const menuButton = document.querySelector<HTMLButtonElement>('.mobile-menu');
+      if (menuButton && menuButton.getClientRects().length > 0) menuButton.focus({ preventScroll: true });
+    };
+  }, [sidebarOpen]);
   const stateVersionRef = useRef('');
   const refreshInFlightRef = useRef(0);
   const refresh = useCallback(async () => {
@@ -284,7 +311,7 @@ export function App() {
   if (!state) return <div className="boot-screen"><div className="brand"><span className="brand-mark"><Layers2 size={20} /></span><span>Nyoru <strong>STUDIO</strong></span></div><div className="boot-skeleton"><div /><div /><div /></div><p className="muted">작업실을 불러오는 중…</p><ErrorNotice message={connectionError} />{connectionError && <Button onClick={() => void task.run(refresh)}>다시 연결</Button>}</div>;
   return <div className={`studio ${inspectorOpen && project ? 'with-inspector' : ''}`}>
     {sidebarOpen && <button className="sidebar-backdrop" aria-label="캐릭터 목록 닫기" onClick={() => setSidebarOpen(false)} />}
-    <aside className={`sidebar ${sidebarOpen ? 'open' : ''}`}>
+    <aside ref={sidebarRef} className={`sidebar ${sidebarOpen ? 'open' : ''}`} aria-label="캐릭터 작업실">
       <div className="brand"><span className="brand-mark"><Layers2 size={20} /></span><span>Nyoru <strong>STUDIO</strong></span><IconButton className="sidebar-close" label="목록 닫기" onClick={() => setSidebarOpen(false)}><X size={18} /></IconButton></div>
       <div className="sidebar-intro"><span>캐릭터 작업실 <span className="count">{state.projects.length}</span></span><IconButton label="폴더 만들기" onClick={() => setFolderEditor('new')}><FolderPlus size={17} /></IconButton></div>
       <div className="sidebar-search"><Search size={15} /><input aria-label="캐릭터 검색" value={search} onChange={event => setSearch(event.target.value)} placeholder="모든 폴더에서 찾기" /></div>
@@ -292,7 +319,7 @@ export function App() {
       <Button className="add-character" onClick={() => setModal('new-project')}><Plus size={17} />캐릭터 추가</Button>
       <div className="sidebar-bottom"><button className="account-indicator" onClick={() => setModal('accounts')}><span className={`connection-dot ${connectedAccount?.status === 'ready' ? 'ready' : ''}`} /><span><strong>{connectedAccount?.name || '계정 연결하기'}</strong><small>{connectedAccount?.quota != null ? `무료 생성량 ${connectedAccount.quota}%` : 'NovelAI API'}</small></span><ChevronRight size={14} /></button></div>
     </aside>
-    <main className="main-workspace"><header className="topbar"><div className="topbar-left"><IconButton className="mobile-menu" label="캐릭터 목록 열기" onClick={() => { if (!window.matchMedia('(min-width: 80rem)').matches) setInspectorOpen(false); setSidebarOpen(true); }}><Menu size={20} /></IconButton></div><div className="topbar-actions"><button className="topbar-btn" aria-label="파일 가져오기" title="파일 가져오기" onClick={() => setModal('import')}><FolderInput size={15} /><span>파일 가져오기</span></button><span className="topbar-divider" aria-hidden="true" /><button className={`topbar-btn ${activeRefCount > 0 ? 'has-refs' : ''}`} disabled={!project} aria-label="레퍼런스 관리 열기" onClick={() => setModal('references')}><Images size={15} /><span>레퍼런스</span>{activeRefCount > 0 && <span className="count">{activeRefCount}</span>}</button><button className="topbar-btn agent-btn" aria-label="내장 AI 에이전트 열기" onClick={() => setModal('agent')}><Bot size={15} /><span>AI 에이전트</span></button><button className="topbar-btn" aria-label="가이드 모듈 열기" onClick={() => setModal('modules')}><BookOpen size={15} /><span>모듈</span></button><button className="topbar-btn" aria-label="스튜디오 설정 열기" onClick={() => setModal('settings')}><SlidersHorizontal size={15} /><span>설정</span></button></div></header>
+    <main className="main-workspace" aria-hidden={sidebarOpen ? true : undefined} inert={sidebarOpen ? true : undefined}><header className="topbar"><div className="topbar-left"><IconButton className="mobile-menu" label="캐릭터 목록 열기" onClick={() => { if (!window.matchMedia('(min-width: 80rem)').matches) setInspectorOpen(false); setSidebarOpen(true); }}><Menu size={20} /></IconButton></div><div className="topbar-actions"><button className="topbar-btn" aria-label="파일 가져오기" title="파일 가져오기" onClick={() => setModal('import')}><FolderInput size={15} /><span>파일 가져오기</span></button><span className="topbar-divider" aria-hidden="true" /><button className={`topbar-btn ${activeRefCount > 0 ? 'has-refs' : ''}`} disabled={!project} aria-label="레퍼런스 관리 열기" onClick={() => setModal('references')}><Images size={15} /><span>레퍼런스</span>{activeRefCount > 0 && <span className="count">{activeRefCount}</span>}</button><button className="topbar-btn agent-btn" aria-label="내장 AI 에이전트 열기" onClick={() => setModal('agent')}><Bot size={15} /><span>AI 에이전트</span></button><button className="topbar-btn" aria-label="가이드 모듈 열기" onClick={() => setModal('modules')}><BookOpen size={15} /><span>모듈</span></button><button className="topbar-btn" aria-label="스튜디오 설정 열기" onClick={() => setModal('settings')}><SlidersHorizontal size={15} /><span>설정</span></button></div></header>
       <div className="workspace-scroll"><ErrorNotice message={connectionError} /><ErrorNotice message={task.error} onDismiss={() => task.setError(null)} />
         {updateDone ? <div className="update-banner" role="status">
           <Sparkles size={16} />
