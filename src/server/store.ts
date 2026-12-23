@@ -174,7 +174,9 @@ export class Store {
   encrypt(value: string) { const iv = randomBytes(12); const cipher = createCipheriv('aes-256-gcm', this.key, iv); const data = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()]); return Buffer.concat([iv, cipher.getAuthTag(), data]).toString('base64'); }
   decrypt(value: string) { const b = Buffer.from(value, 'base64'); const cipher = createDecipheriv('aes-256-gcm', this.key, b.subarray(0, 12)); cipher.setAuthTag(b.subarray(12, 28)); return Buffer.concat([cipher.update(b.subarray(28)), cipher.final()]).toString('utf8'); }
   addAccount(name: string, token: string): Account {
-    if (this.list<StoredAccount>('accounts').some(a => this.decrypt(a.encryptedToken) === token)) throw new Error('이미 등록된 API 토큰입니다.');
+    if (this.list<StoredAccount>('accounts').some(a => {
+      try { return this.decrypt(a.encryptedToken) === token; } catch { return false; }
+    })) throw new Error('이미 등록된 API 토큰입니다.');
     const account: StoredAccount = { id: id(), name, tokenHint: `••••${token.slice(-4)}`, enabled: true, priority: this.list('accounts').length, active: null, tier: null, quota: null, unavailable: false, anlas: null, status: 'unchecked', encryptedToken: this.encrypt(token) };
     this.put('accounts', account); if (!this.meta('activeAccountId')) this.setMeta('activeAccountId', account.id); const { encryptedToken: _, ...safe } = account; return safe;
   }

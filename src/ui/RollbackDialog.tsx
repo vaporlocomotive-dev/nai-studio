@@ -66,6 +66,10 @@ export function RollbackDialog({ state, project, preset, folderId, folderName, i
 
   useEffect(() => {
     let cancelled = false;
+    setSnapshots([]);
+    setFolderSummary(null);
+    setNotice('');
+    task.setError(null);
     void loadAll(() => cancelled);
     return () => { cancelled = true; };
   }, [project?.id, folderRouteKey]);
@@ -222,7 +226,7 @@ export function RollbackDialog({ state, project, preset, folderId, folderName, i
               </div>
             )}
             <div className="button-row end">
-              <Button variant="primary" busy={task.busy} disabled={folderSummary.lastAiEligible.length === 0} onClick={() => void task.run(async () => {
+              <Button variant="primary" busy={task.busy} disabled={loading || folderSummary.lastAiEligible.length === 0} onClick={() => void task.run(async () => {
                 const res = await api<{ restored: number; skipped: number }>(`/api/folders/${folderRouteKey}/rollback`, 'POST', { mode: 'last-ai', restoreImageSelections: restoreImages });
                 await refresh();
                 onRolledBack?.();
@@ -236,7 +240,7 @@ export function RollbackDialog({ state, project, preset, folderId, folderName, i
             <Field label={`‘${folderName}’ 폴더 전체 수동 백업 만들기`} hint="폴더 단위 AI 작업이나 화풍 변경 전에 체크포인트를 남겨 두세요.">
               <input value={checkpointLabel} onChange={e => setCheckpointLabel(e.target.value)} placeholder="예: 폴더 전체 작업 전 백업" />
             </Field>
-            <Button busy={task.busy} disabled={folderSummary.projectCount === 0} onClick={() => void task.run(async () => {
+            <Button busy={task.busy} disabled={loading || folderSummary.projectCount === 0} onClick={() => void task.run(async () => {
               const res = await api<{ count: number }>(`/api/folders/${folderRouteKey}/snapshots`, 'POST', { label: checkpointLabel.trim() || undefined });
               setCheckpointLabel('');
               setNotice(`‘${folderName}’ 폴더의 캐릭터 ${res.count}명을 한 번에 백업했어요.`);
@@ -261,7 +265,7 @@ export function RollbackDialog({ state, project, preset, folderId, folderName, i
                       <span>포함 캐릭터: {batch.projectNames.slice(0, 8).join(', ')}{batch.projectNames.length > 8 ? ` 외 ${batch.projectNames.length - 8}명` : ''}</span>
                     </div>
                     <div className="button-row end">
-                      <Button variant="primary" busy={task.busy} onClick={() => void task.run(async () => {
+                      <Button variant="primary" busy={task.busy} disabled={loading} onClick={() => void task.run(async () => {
                         const res = await api<{ restored: number }>(`/api/folders/${folderRouteKey}/rollback`, 'POST', { mode: 'batch', batchId: batch.batchId, restoreImageSelections: restoreImages });
                         await refresh();
                         onRolledBack?.();

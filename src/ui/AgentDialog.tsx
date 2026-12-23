@@ -277,7 +277,7 @@ export function AgentDialog({
   };
 
   const startNewChat = () => {
-    if (isRunning) return;
+    if (isRunning || task.busy) return;
     setMode('chat');
     setActiveRun(null);
     setChatInput('');
@@ -359,7 +359,7 @@ export function AgentDialog({
     ) : (
       <div className="agent-workspace">
         <aside className="agent-sidebar" aria-label="채팅방 및 실행 목록">
-          <Button variant="primary" className="agent-new-chat-btn" disabled={isRunning} onClick={startNewChat}>
+          <Button variant="primary" className="agent-new-chat-btn" disabled={isRunning || task.busy} onClick={startNewChat}>
             <Plus size={15} />새 채팅
           </Button>
           <div className="agent-session-list">
@@ -374,7 +374,9 @@ export function AgentDialog({
                   <button
                     type="button"
                     className="agent-session-card-btn"
+                    disabled={task.busy}
                     onClick={() => {
+                      if (task.busy) return;
                       setActiveRun(run);
                       setMode(run.mode === 'folder' && folderProjects.length > 0 ? 'folder' : 'chat');
                     }}
