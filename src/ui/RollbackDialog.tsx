@@ -263,6 +263,7 @@ export function RollbackDialog({ state, project, preset, folderId, folderName, i
                     <div className="button-row end">
                       <Button variant="primary" busy={task.busy} onClick={() => void task.run(async () => {
                         const res = await api<{ restored: number }>(`/api/folders/${folderRouteKey}/rollback`, 'POST', { mode: 'batch', batchId: batch.batchId, restoreImageSelections: restoreImages });
+                        await refresh();
                         onRolledBack?.();
                         setNotice(`‘${batch.label}’ 시점으로 폴더 내 ${res.restored}명을 롤백했어요!`);
                         await loadAll();

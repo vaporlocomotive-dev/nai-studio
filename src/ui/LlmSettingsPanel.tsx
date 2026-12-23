@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, Bot, Check, Pencil, PlugZap, Plus, ShieldCheck, Star, Trash2, X } from 'lucide-react';
 import type { GeminiSafetyThreshold, LlmProfile, LlmProviderKind, LlmReasoningEffort, LlmServiceTier, StudioState } from '../shared/types';
 import { api, errorMessage } from './api';
@@ -68,31 +68,40 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
   const [presencePenalty, setPresencePenalty] = useState<number | null>(null);
   const [reasoningEffort, setReasoningEffort] = useState<LlmReasoningEffort>('default');
   const [geminiSafetyThreshold, setGeminiSafetyThreshold] = useState<GeminiSafetyThreshold>('default');
-  const [isDefault, setIsDefault] = useState(true);
+  const [isDefault, setIsDefault] = useState(false);
   const [showTosWarning, setShowTosWarning] = useState(false);
   const [topSystemPrompt, setTopSystemPrompt] = useState(() => state.settings.agentSystemPrompt ?? '');
+  const [topPromptDirty, setTopPromptDirty] = useState(false);
   const [topPromptSaved, setTopPromptSaved] = useState(false);
+  const topPromptRef = useRef(topSystemPrompt); topPromptRef.current = topSystemPrompt;
+  const profilesRef = useRef<LlmProfile[]>(profiles); profilesRef.current = profiles;
   const [testingId, setTestingId] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, { ok: boolean; text: string }>>({});
   const task = useTask(refresh);
   const allowMcpAgentCall = Boolean(state.settings.allowMcpAgentCall);
 
-  useEffect(() => { setTopSystemPrompt(state.settings.agentSystemPrompt ?? ''); }, [state.settings.agentSystemPrompt]);
+  useEffect(() => { if (!topPromptDirty) setTopSystemPrompt(state.settings.agentSystemPrompt ?? ''); }, [state.settings.agentSystemPrompt, topPromptDirty]);
 
-  const loadProfiles = async () => {
+  const loadProfiles = async (): Promise<LlmProfile[] | undefined> => {
     setLoading(true);
     try {
-      setProfiles(await api<LlmProfile[]>('/api/llm/profiles'));
+      const list = await api<LlmProfile[]>('/api/llm/profiles');
+      profilesRef.current = list;
+      setProfiles(list);
+      return list;
     } catch (error) {
       task.setError(errorMessage(error));
+      return undefined;
     } finally {
       setLoading(false);
     }
   };
 
-  useEffect(() => { void loadProfiles(); }, []);
+  useEffect(() => {
+    void loadProfiles().then(list => { if (list && !editingId) setIsDefault(list.length === 0); });
+  }, []);
 
-  const resetForm = () => {
+  const resetForm = (profileCount = profilesRef.current.length) => {
     setEditingId(null);
     setName('');
     setProvider('openai-compatible');
@@ -107,7 +116,7 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
     setPresencePenalty(null);
     setReasoningEffort('default');
     setGeminiSafetyThreshold('default');
-    setIsDefault(profiles.length === 0);
+    setIsDefault(profileCount === 0);
     setShowTosWarning(false);
   };
 
@@ -173,8 +182,8 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
           ...sharedTuning,
         });
       }
-      await loadProfiles();
-      resetForm();
+      const list = await loadProfiles();
+      resetForm(list ? list.length : profilesRef.current.length);
     });
   };
 
@@ -235,7 +244,7 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
         <textarea
           rows={4}
           value={topSystemPrompt}
-          onChange={event => { setTopPromptSaved(false); setTopSystemPrompt(event.target.value); }}
+          onChange={event => { setTopPromptSaved(false); setTopPromptDirty(true); setTopSystemPrompt(event.target.value); }}
           placeholder="예: 모든 캐릭터는 애니메이션풍 성인 체형으로 일관되게 설계하고, 한국어로 작업 결과를 간결하게 보고해 줘."
         />
       </Field>
@@ -244,8 +253,12 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
           variant="primary"
           busy={task.busy}
           onClick={() => void task.run(async () => {
-            await api('/api/settings', 'POST', { agentSystemPrompt: topSystemPrompt });
-            setTopPromptSaved(true);
+            const submitted = topSystemPrompt;
+            await api('/api/settings', 'POST', { agentSystemPrompt: submitted });
+            if (topPromptRef.current === submitted) {
+              setTopPromptDirty(false);
+              setTopPromptSaved(true);
+            }
           })}
         >
           <Check size={15} />최상단 프롬프트 저장
@@ -301,8 +314,9 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
             </Button>
             <IconButton label={`${profile.name} API 프로필 삭제`} onClick={() => void task.run(async () => {
               await api(`/api/llm/profiles/${profile.id}`, 'DELETE');
-              if (editingId === profile.id) resetForm();
-              await loadProfiles();
+              const list = await loadProfiles();
+              if (editingId === profile.id) resetForm(list ? list.length : profilesRef.current.length);
+              else if (list && list.length === 0) setIsDefault(true);
             })}>
               <Trash2 size={16} />
             </IconButton>
@@ -314,7 +328,7 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
     <form className="form-section" onSubmit={event => void handleSubmit(event)}>
       <div className="section-heading">
         <h3>{editingId ? 'AI API 프로필 수정' : '새 AI API 프로필 추가'}</h3>
-        {editingId && <Button variant="ghost" onClick={resetForm}><X size={14} />수정 취소</Button>}
+        {editingId && <Button variant="ghost" onClick={() => resetForm()}><X size={14} />수정 취소</Button>}
       </div>
 
       <div className="llm-preset-chips" role="group" aria-label="빠른 API 프리셋">

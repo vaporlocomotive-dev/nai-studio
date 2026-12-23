@@ -104,7 +104,7 @@ export function ReviewWorldcupModal({ project, assets, initialRejectedIds, onSyn
   useEffect(() => {
     function onKey(event: globalThis.KeyboardEvent) {
       if (event.ctrlKey || event.metaKey || event.altKey) return;
-      const target = event.target as HTMLElement | null;
+      const target = event.target instanceof Element ? event.target : null;
       if (target?.closest('input, textarea, select, [contenteditable="true"]')) return;
       const onInteractive = Boolean(target?.closest('button, a, summary'));
       if (event.key.toLowerCase() === 'z') {

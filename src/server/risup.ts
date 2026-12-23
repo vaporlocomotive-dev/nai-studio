@@ -146,7 +146,10 @@ function decodeRawRisuPresetObject(buffer: Buffer): Record<string, unknown> {
   if (trimmed.startsWith('{')) {
     try {
       const parsed = JSON.parse(trimmed);
-      if (parsed && typeof parsed === 'object') return parsed as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        && ('promptTemplate' in parsed || 'mainPrompt' in parsed || 'customPromptTemplateToggle' in parsed)) {
+        return parsed as Record<string, unknown>;
+      }
     } catch { /* fall through to binary formats */ }
   }
 
