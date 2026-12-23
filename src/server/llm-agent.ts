@@ -972,8 +972,17 @@ function buildAgentTools(studio: Studio, allowQueueGeneration: boolean, mode: 'c
   return tools;
 }
 
-async function executeAgentTool(studio: Studio, tool: string, args: Record<string, unknown>, allowQueueGeneration: boolean): Promise<{ ok: boolean; body: unknown }> {
+async function executeAgentTool(studio: Studio, tool: string, args: Record<string, unknown>, allowQueueGeneration: boolean, allowedTools?: ReadonlySet<string>): Promise<{ ok: boolean; body: unknown }> {
   try {
+    if (allowedTools && !allowedTools.has(tool)) {
+      if (tool === 'queue_generation' && !allowQueueGeneration) {
+        throw new StudioError('사용자가 자동 생성 예약을 허용하지 않았습니다.', 403);
+      }
+      if ((tool === 'pause_generation' || tool === 'resume_generation') && !allowQueueGeneration) {
+        throw new StudioError('사용자가 자동 생성 제어를 허용하지 않았습니다.', 403);
+      }
+      throw new StudioError(`내장 에이전트에서 허용되지 않는 도구입니다: ${tool}`, 403);
+    }
     switch (tool) {
       case 'list_folders':
         return { ok: true, body: studio.listFolders() };
@@ -1383,6 +1392,9 @@ export class LlmAgentManager {
     const abort = new AbortController();
     const state: LlmRunState = {
       ...existing,
+      steps: [...(existing.steps ?? [])],
+      usage: { ...existing.usage },
+      completedProjectIds: [...(existing.completedProjectIds ?? [])],
       mode: 'chat',
       profileId: profile.id,
       profileName: profile.name,
@@ -1414,6 +1426,7 @@ export class LlmAgentManager {
     try {
       const baseSystemPrompt = buildChatSystemPrompt(studio, { folderId: state.folderId, projectId: state.projectId });
       const tools = buildAgentTools(studio, state.allowQueueGeneration, 'chat');
+      const allowedTools = new Set(tools.map(t => t.name));
       const history = state.messages ?? [{ role: 'user' as const, content: state.instruction, at: state.startedAt }];
       const { systemPrompt, messages, afterChatMessages } = buildStructuredMessagesWithRisu(
         profile.provider,
@@ -1456,7 +1469,19 @@ export class LlmAgentManager {
             this.pushStep(state, { kind: 'info', summary: '도구 조회 후 빈 응답이 와서 1회 자동 이어서 진행해요…' });
             const nudge = '도구 결과를 확인했습니다. 요청받은 다음 단계(예: apply_character_plan 저장 또는 결과 답변)를 이어서 진행해 주세요.';
             if (profile.provider === 'gemini') {
-              messages.push({ role: 'user', parts: [{ text: nudge }] });
+              const lastMsg = messages[messages.length - 1] as { role?: string; parts?: unknown } | undefined;
+              const emptyGeminiModel = lastMsg?.role === 'model' && Array.isArray(lastMsg.parts) && lastMsg.parts.length === 0;
+              if (emptyGeminiModel) {
+                messages.pop();
+                const prevUser = messages[messages.length - 1] as { role?: string; parts?: unknown } | undefined;
+                if (prevUser?.role === 'user' && Array.isArray(prevUser.parts)) {
+                  messages[messages.length - 1] = { role: 'user', parts: [...prevUser.parts, { text: nudge }] };
+                } else {
+                  messages.push({ role: 'user', parts: [{ text: nudge }] });
+                }
+              } else {
+                messages.push({ role: 'user', parts: [{ text: nudge }] });
+              }
             } else if (profile.provider === 'anthropic') {
               const lastMsg = messages[messages.length - 1] as { role?: string; content?: unknown } | undefined;
               const emptyAnthropicAssistant = lastMsg?.role === 'assistant' && Array.isArray(lastMsg.content) && lastMsg.content.length === 0;
@@ -1490,7 +1515,7 @@ export class LlmAgentManager {
           this.persist(studio, state);
           const result = tc.parseError
             ? { ok: false, body: { error: tc.parseError } }
-            : await executeAgentTool(studio, tc.name, tc.args, state.allowQueueGeneration);
+            : await executeAgentTool(studio, tc.name, tc.args, state.allowQueueGeneration, allowedTools);
           const resultJson = JSON.stringify(result.body);
           this.pushStep(state, {
             kind: result.ok ? 'tool_result' : 'error',
@@ -1585,6 +1610,9 @@ export class LlmAgentManager {
     const abort = new AbortController();
     const state: LlmRunState = {
       ...existing,
+      steps: [...(existing.steps ?? [])],
+      usage: { ...existing.usage },
+      completedProjectIds: [...(existing.completedProjectIds ?? [])],
       profileId: profile.id,
       profileName: profile.name,
       model: profile.model,
@@ -1703,6 +1731,7 @@ export class LlmAgentManager {
     const freshProject = studio.project(project.id);
     const { systemPrompt: baseSystemPrompt, compactBrief } = buildCompactBriefForAgent(studio, freshProject);
     const tools = buildAgentTools(studio, allowQueueGeneration);
+    const allowedTools = new Set(tools.map(t => t.name));
     const userText = `사용자 지시:\n${instruction}\n\n대상 캐릭터 작업 브리프(JSON):\n${JSON.stringify(compactBrief)}`;
     const { systemPrompt, messages, afterChatMessages } = buildStructuredMessagesWithRisu(
       profile.provider,
@@ -1743,7 +1772,7 @@ export class LlmAgentManager {
         this.pushStep(state, { kind: 'tool_call', projectId: project.id, projectName: project.name, tool: tc.name, summary: `${tc.name} 호출` });
         const result = tc.parseError
           ? { ok: false, body: { error: tc.parseError } }
-          : await executeAgentTool(studio, tc.name, tc.args, allowQueueGeneration);
+          : await executeAgentTool(studio, tc.name, tc.args, allowQueueGeneration, allowedTools);
         if (tc.name === 'apply_character_plan' && result.ok) planSaved = true;
         const resultJson = JSON.stringify(result.body);
         this.pushStep(state, {
@@ -1789,6 +1818,7 @@ export class LlmAgentManager {
         this.persist(studio, state);
         try {
           const r = await this.runForProject(studio, profile, apiKey, proj, state.instruction, state.allowQueueGeneration, state, signal);
+          if (signal.aborted) return;
           if (!state.completedProjectIds.includes(proj.id)) state.completedProjectIds.push(proj.id);
           state.failedProjectIds = state.failedProjectIds.filter(pid => pid !== proj.id);
           if (r) replies.push(state.totalProjects > 1 ? `[${proj.name}]\n${r}` : r);
