@@ -91,13 +91,24 @@ function parseIpv6Hextets(host: string): number[] | null {
 }
 
 function extractMappedIpv4(hextets: readonly number[]): [number, number, number, number] | null {
-  if (
-    hextets[0] === 0 && hextets[1] === 0 && hextets[2] === 0 &&
-    hextets[3] === 0 && hextets[4] === 0 && hextets[5] === 0xffff
-  ) {
-    const hi = hextets[6]!;
-    const lo = hextets[7]!;
-    return [(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff];
+  const hi = hextets[6]!;
+  const lo = hextets[7]!;
+  const toOctets = (): [number, number, number, number] => [(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff];
+  // IPv4-mapped (::ffff:0:0/96)
+  if (hextets[0] === 0 && hextets[1] === 0 && hextets[2] === 0 && hextets[3] === 0 && hextets[4] === 0 && hextets[5] === 0xffff) {
+    return toOctets();
+  }
+  // IPv4-translated (::ffff:0:0:0/96)
+  if (hextets[0] === 0 && hextets[1] === 0 && hextets[2] === 0 && hextets[3] === 0 && hextets[4] === 0xffff && hextets[5] === 0) {
+    return toOctets();
+  }
+  // IPv4-compatible (::/96, excluding :: and ::1 which are handled directly)
+  if (hextets[0] === 0 && hextets[1] === 0 && hextets[2] === 0 && hextets[3] === 0 && hextets[4] === 0 && hextets[5] === 0 && (hi !== 0 || lo > 1)) {
+    return toOctets();
+  }
+  // NAT64 well-known prefix (64:ff9b::/96)
+  if (hextets[0] === 0x0064 && hextets[1] === 0xff9b && hextets[2] === 0 && hextets[3] === 0 && hextets[4] === 0 && hextets[5] === 0) {
+    return toOctets();
   }
   return null;
 }
@@ -641,7 +652,8 @@ async function callProviderTurn(
   // anthropic
   const endpoint = appendEndpointPath(baseUrl, '/messages', '/messages');
   const resolvedMaxTokens = maxTokens ?? 8192;
-  const useClaudeThinking = Boolean(effort && effort !== 'none' && resolvedMaxTokens > 1);
+  // Anthropic requires thinking.budget_tokens >= 1024 and max_tokens > budget_tokens (so max_tokens >= 1025).
+  const useClaudeThinking = Boolean(effort && effort !== 'none' && resolvedMaxTokens > 1024);
   const body: Record<string, unknown> = {
     model,
     max_tokens: resolvedMaxTokens,
@@ -1443,8 +1455,27 @@ export class LlmAgentManager {
             nudgedAfterEmpty = true;
             this.pushStep(state, { kind: 'info', summary: '도구 조회 후 빈 응답이 와서 1회 자동 이어서 진행해요…' });
             const nudge = '도구 결과를 확인했습니다. 요청받은 다음 단계(예: apply_character_plan 저장 또는 결과 답변)를 이어서 진행해 주세요.';
-            if (profile.provider === 'gemini') messages.push({ role: 'user', parts: [{ text: nudge }] });
-            else messages.push({ role: 'user', content: nudge });
+            if (profile.provider === 'gemini') {
+              messages.push({ role: 'user', parts: [{ text: nudge }] });
+            } else if (profile.provider === 'anthropic') {
+              const lastMsg = messages[messages.length - 1] as { role?: string; content?: unknown } | undefined;
+              const emptyAnthropicAssistant = lastMsg?.role === 'assistant' && Array.isArray(lastMsg.content) && lastMsg.content.length === 0;
+              if (emptyAnthropicAssistant) {
+                messages.pop();
+                const prevUser = messages[messages.length - 1] as { role?: string; content?: unknown } | undefined;
+                if (prevUser?.role === 'user' && Array.isArray(prevUser.content)) {
+                  messages[messages.length - 1] = { role: 'user', content: [...prevUser.content, { type: 'text', text: nudge }] };
+                } else if (prevUser?.role === 'user' && typeof prevUser.content === 'string') {
+                  messages[messages.length - 1] = { role: 'user', content: `${prevUser.content}\n\n${nudge}` };
+                } else {
+                  messages.push({ role: 'user', content: nudge });
+                }
+              } else {
+                messages.push({ role: 'user', content: nudge });
+              }
+            } else {
+              messages.push({ role: 'user', content: nudge });
+            }
             continue;
           }
           break;

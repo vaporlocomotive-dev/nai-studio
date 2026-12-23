@@ -278,8 +278,8 @@ export async function lookupPromptTags(input: { tags: string[] }, fetcher: typeo
       if (e6Hit) hints.push(e6Hit.summary ? `[E621 ${e6Hit.category} | ${e6Hit.postCount}건] ${e6Hit.summary}` : `[E621 ${e6Hit.category} | ${e6Hit.postCount}건 등재]`);
       const combinedHint = hints.filter(Boolean).join(' / ') || undefined;
       const maxCount = Math.max(dbHit?.postCount ?? 0, e6Hit?.postCount ?? 0);
-      const relatedDanbooruTags = hasLocalDb && (!dbHit || maxCount < 30) ? findLocalRelated(localDb, canonical, 5) : undefined;
-      const relatedE621Tags = hasLocalE6 && (!e6Hit || maxCount < 30) ? findLocalRelated(localE6, canonical, 5) : undefined;
+      const relatedDanbooruTags = hasLocalDb && (!dbHit || dbHit.postCount < 30) ? findLocalRelated(localDb, canonical, 5) : undefined;
+      const relatedE621Tags = hasLocalE6 && (!e6Hit || e6Hit.postCount < 30) ? findLocalRelated(localE6, canonical, 5) : undefined;
       const useE621Url = !dbHit && !!e6Hit;
       result.set(name, {
         canonicalNAI: canonical, status,

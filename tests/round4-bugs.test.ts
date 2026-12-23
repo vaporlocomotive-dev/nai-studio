@@ -148,9 +148,8 @@ test('anthropic thinking budget stays below the configured max_tokens', async t 
     assert.equal(result.reply, 'OK');
     assert.ok(captured, 'provider request captured');
     assert.equal(captured!.max_tokens, 256);
-    const thinking = captured!.thinking as { type: string; budget_tokens: number };
-    assert.equal(thinking.type, 'enabled');
-    assert.ok(thinking.budget_tokens < 256, `budget_tokens ${thinking.budget_tokens} must be below max_tokens 256`);
+    // Anthropic requires thinking.budget_tokens >= 1024 and < max_tokens, so max_tokens <= 1024 must omit thinking.
+    assert.equal(captured!.thinking, undefined);
   } finally { globalThis.fetch = origFetch; }
 });
 

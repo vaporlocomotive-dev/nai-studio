@@ -70,7 +70,8 @@ export const exportSchema = z.object({ projectIds: z.array(makeName()).optional(
 const forbidden = /(?:\b(?:quality|aesthetic|masterpiece|photorealistic|watercolor|oil painting|rendering|illustration style)\b|(?<!-)\bstyle\b(?!-)|(?<!\b(?:martial|makeup|escape|con)\s)\bartist\b|화풍|그림체|퀄리티)/i;
 const protectedBackground = /\b(?:(?:white|black|transparent|simple|colored|colourful|colorful) background|background removal)\b/i;
 export function validateAgentTags(value: string, options: { allowBackground?: boolean } = {}) {
-  if (forbidden.test(value) || (!options.allowBackground && protectedBackground.test(value))) {
+  const normalized = value.replaceAll('_', ' ');
+  if (forbidden.test(normalized) || (!options.allowBackground && protectedBackground.test(normalized))) {
     throw new Error(options.allowBackground
       ? 'AI는 화풍·품질 지시를 작성할 수 없습니다. 외형·의상·구도·배경·표정·행동 태그만 전달하세요.'
       : 'AI는 화풍·품질·배경 지시를 작성할 수 없습니다. 외형·의상·구도·표정·행동 태그만 전달하세요.');

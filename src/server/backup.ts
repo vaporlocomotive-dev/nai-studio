@@ -975,7 +975,8 @@ export async function restoreStudioBackup(
               ...(applySecrets && typeof apiKey === 'string' ? { apiKey } : {}),
             };
             const prevUrl = prevLlmOrigins.get(lp.id);
-            const fallbackKey = prevUrl && sameOrigin(lp.baseUrl, prevUrl) ? prevLlmKeys.get(lp.id) : undefined;
+            const prevKey = prevUrl ? prevLlmKeys.get(lp.id) : undefined;
+            const fallbackKey = prevUrl && prevKey ? { ...prevKey, baseUrl: prevUrl } : undefined;
             store.restoreLlmProfile(profileInput, true, fallbackKey);
           }
           // Ensure at least one default LLM profile exists if any were restored

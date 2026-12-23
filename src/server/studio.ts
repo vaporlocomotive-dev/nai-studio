@@ -684,16 +684,24 @@ export class Studio {
   }
   retryJob(jobId: string) { const j = this.store.get<Job>('jobs',jobId); if (!j) throw new StudioError('작업을 찾을 수 없습니다.',404); if (['running','queued','waiting'].includes(j.status)) throw new StudioError('이미 대기 중이거나 실행 중입니다.'); return this.enqueue({projectIds:[j.projectId],presetIds:[j.presetId],force:true,confirmReferenceAnlas:j.references.length>0}); }
   async checkAccount(accountId: string) {
-    try { const s = await this.subscription(this.store.token(accountId)); this.store.updateAccount(accountId,{active:s.active,tier:s.tier,quota:s.quota,unavailable:s.unavailable,anlas:s.anlas,status:!s.active ? 'invalid' : s.unavailable ? 'exhausted' : 'ready',checkedAt:now(),error:undefined}); }
-    catch (e) { this.store.updateAccount(accountId,{status:e instanceof NovelAIError && e.kind === 'auth' ? 'invalid' : 'error',checkedAt:now(),error:e instanceof Error ? e.message : '사용량 조회 실패'}); }
-    return this.store.accounts().find(x=>x.id===accountId)!;
+    if (!this.store.get('accounts', accountId)) return null;
+    try {
+      const s = await this.subscription(this.store.token(accountId));
+      if (!this.store.get('accounts', accountId)) return null;
+      this.store.updateAccount(accountId,{active:s.active,tier:s.tier,quota:s.quota,unavailable:s.unavailable,anlas:s.anlas,status:!s.active ? 'invalid' : s.unavailable ? 'exhausted' : 'ready',checkedAt:now(),error:undefined});
+    } catch (e) {
+      if (!this.store.get('accounts', accountId)) return null;
+      this.store.updateAccount(accountId,{status:e instanceof NovelAIError && e.kind === 'auth' ? 'invalid' : 'error',checkedAt:now(),error:e instanceof Error ? e.message : '사용량 조회 실패'});
+    }
+    return this.store.accounts().find(x=>x.id===accountId) ?? null;
   }
   private async chooseAccount(job: Job): Promise<Account | null> {
     const current = this.store.meta<string>('activeAccountId');
     const enabled = this.store.accounts().filter(a=>a.enabled).sort((a,b) => a.id===current ? -1 : b.id===current ? 1 : a.priority-b.priority);
     const candidates = job.settings.autoSwitchAccounts ? enabled : enabled.filter(a=>a.id===current).slice(0,1);
-    for (let account of candidates) {
-      account = await this.checkAccount(account.id);
+    for (const candidate of candidates) {
+      const account = await this.checkAccount(candidate.id);
+      if (!account) continue;
       if (account.status === 'error') throw new StudioError(`${account.name}: 할당량을 확인하지 못했습니다. 계정 상태를 확인한 뒤 재개하세요.`);
       const isOpus = Boolean(account.active && account.tier === 3);
       const hasAnlas = Boolean(job.settings.allowAnlas && (account.anlas ?? 0) > 0);
@@ -916,11 +924,30 @@ export class Studio {
           }
         }catch(e){result.warnings.push(`${img.filename}: ${e instanceof Error?e.message:'이미지 저장 실패'}`);}
       }
-      if(importedRefs.length>0){
-        const latestProj=this.project(p.id);
-        this.store.put('projects',{...latestProj,references:importedRefs,updatedAt:now()});
+      const finalProj = this.store.transaction(() => {
+        const latestProj = this.store.get<Project>('projects', p.id);
+        if (!latestProj) return null;
+        if (importedRefs.length > 0) {
+          const existingIds = new Set(latestProj.references.map(r => r.assetId));
+          const mergedRefs = [...latestProj.references];
+          let enabledCount = mergedRefs.filter(r => r.enabled).length;
+          for (const ref of importedRefs) {
+            if (mergedRefs.length >= 16) break;
+            if (existingIds.has(ref.assetId)) continue;
+            const enabled = ref.enabled && enabledCount < 8;
+            if (enabled) enabledCount++;
+            mergedRefs.push({ ...ref, enabled });
+            existingIds.add(ref.assetId);
+          }
+          return this.store.put('projects', { ...latestProj, references: mergedRefs, revision: latestProj.revision + 1, updatedAt: now() });
+        }
+        return latestProj;
+      });
+      if (!finalProj) {
+        if (spec.raw !== undefined) await unlink(resolveInsideDir(this.store.importsDir, `${p.id}.json`)).catch(() => {});
+        continue;
       }
-      projects.push(this.project(p.id));
+      projects.push(finalProj);
     }
     return {projects,styles:styles.map(({raw:_,...s})=>s),warnings:result.warnings};
   }

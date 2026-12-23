@@ -56,6 +56,7 @@ export function BackupPanel({
   const mountedRef = useRef(true);
   const exportTask = useTask();
   const restoreTask = useTask(refresh);
+  const anyBusy = restoreTask.busy || exportTask.busy;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -63,12 +64,12 @@ export function BackupPanel({
   }, []);
 
   useEffect(() => {
-    onBusyChange?.(restoreTask.busy || exportTask.busy);
-    return () => { onBusyChange?.(false); };
-  }, [restoreTask.busy, exportTask.busy, onBusyChange]);
+    onBusyChange?.(anyBusy);
+  }, [anyBusy, onBusyChange]);
+  useEffect(() => () => { onBusyChange?.(false); }, [onBusyChange]);
 
   function selectFile(picked: File | null) {
-    if (restoreTask.busy || !picked) return;
+    if (anyBusy || !picked) return;
     if (!picked.name.toLowerCase().endsWith('.zip')) {
       setFile(null);
       setConfirmReplace(false);
@@ -142,7 +143,7 @@ export function BackupPanel({
       <ErrorNotice message={exportTask.error} onDismiss={() => exportTask.setError(null)} />
       {exportNotice && <p className="selection-notice" role="status"><Check size={14} style={{ verticalAlign: 'text-bottom', marginRight: 4 }} />{exportNotice}</p>}
       <div className="button-row end">
-        <Button variant="primary" busy={exportTask.busy} onClick={() => void exportTask.run(runExport)}>
+        <Button variant="primary" busy={exportTask.busy} disabled={restoreTask.busy} onClick={() => void exportTask.run(runExport)}>
           <Download size={16} />전체 백업 다운로드 (.zip)
         </Button>
       </div>
@@ -163,14 +164,14 @@ export function BackupPanel({
       <button
         type="button"
         className={`dropzone ${drag ? 'dragging' : ''}`}
-        disabled={restoreTask.busy}
+        disabled={anyBusy}
         onClick={() => fileInput.current?.click()}
-        onDragOver={event => { event.preventDefault(); if (!restoreTask.busy) setDrag(true); }}
+        onDragOver={event => { event.preventDefault(); if (!anyBusy) setDrag(true); }}
         onDragLeave={() => setDrag(false)}
         onDrop={event => {
           event.preventDefault();
           setDrag(false);
-          if (restoreTask.busy) return;
+          if (anyBusy) return;
           selectFile(event.dataTransfer.files?.[0] ?? null);
         }}
       >
@@ -183,14 +184,14 @@ export function BackupPanel({
           <Archive size={16} />
           <span className="grow truncate">{file.name}</span>
           <small>{bytes(file.size)}</small>
-          <IconButton label="선택한 백업 파일 해제" disabled={restoreTask.busy} onClick={() => { setFile(null); setConfirmReplace(false); setRestoreResult(null); }}>
+          <IconButton label="선택한 백업 파일 해제" disabled={anyBusy} onClick={() => { setFile(null); setConfirmReplace(false); setRestoreResult(null); }}>
             <X size={15} />
           </IconButton>
         </div>
       )}
 
       <Field label="복원 방식">
-        <select value={mode} disabled={restoreTask.busy} onChange={event => { setMode(event.target.value as 'merge' | 'replace'); setConfirmReplace(false); }}>
+        <select value={mode} disabled={anyBusy} onChange={event => { setMode(event.target.value as 'merge' | 'replace'); setConfirmReplace(false); }}>
           <option value="merge">병합 복원 (권장 — 기존 캐릭터·폴더 유지 + 백업 항목 추가/갱신)</option>
           <option value="replace">전체 덮어쓰기 (현재 작업실 데이터를 지우고 백업 시점 그대로 복원)</option>
         </select>
@@ -202,7 +203,7 @@ export function BackupPanel({
           hint="끄면 현재 스튜디오 설정과 화풍은 유지하고, 캐릭터·폴더·에셋만 추가/병합해요."
           checked={applySettings}
           onChange={setApplySettings}
-          disabled={restoreTask.busy}
+          disabled={anyBusy}
         />
       )}
 
@@ -211,7 +212,7 @@ export function BackupPanel({
         hint="백업 파일에 키가 없는 경우에는 현재 등록된 키가 그대로 유지돼요."
         checked={restoreSecrets}
         onChange={setRestoreSecrets}
-        disabled={restoreTask.busy}
+        disabled={anyBusy}
       />
 
       {mode === 'replace' && (
@@ -240,19 +241,19 @@ export function BackupPanel({
       <div className="button-row end">
         {mode === 'replace' ? (
           !confirmReplace ? (
-            <Button variant="danger" disabled={!file || restoreTask.busy} onClick={() => setConfirmReplace(true)}>
+            <Button variant="danger" disabled={!file || anyBusy} onClick={() => setConfirmReplace(true)}>
               <RotateCcw size={16} />전체 덮어쓰기 복원
             </Button>
           ) : (
             <>
-              <Button disabled={restoreTask.busy} onClick={() => setConfirmReplace(false)}>취소</Button>
-              <Button variant="danger" busy={restoreTask.busy} disabled={!file} onClick={() => void restoreTask.run(runRestore)}>
+              <Button disabled={anyBusy} onClick={() => setConfirmReplace(false)}>취소</Button>
+              <Button variant="danger" busy={restoreTask.busy} disabled={!file || exportTask.busy} onClick={() => void restoreTask.run(runRestore)}>
                 <RotateCcw size={16} />정말 전체 덮어쓰기 복원 실행
               </Button>
             </>
           )
         ) : (
-          <Button variant="primary" busy={restoreTask.busy} disabled={!file} onClick={() => void restoreTask.run(runRestore)}>
+          <Button variant="primary" busy={restoreTask.busy} disabled={!file || exportTask.busy} onClick={() => void restoreTask.run(runRestore)}>
             <RotateCcw size={16} />병합 복원 실행
           </Button>
         )}

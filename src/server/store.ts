@@ -468,7 +468,7 @@ export class Store {
   restoreLlmProfile(
     profile: LlmProfile & { apiKey?: string },
     preserveExistingKey = true,
-    fallback?: { encryptedApiKey: string; keyHint: string },
+    fallback?: { encryptedApiKey: string; keyHint: string; baseUrl: string },
   ): LlmProfile {
     const row = this.db.prepare('SELECT value FROM llm_profiles WHERE id=?').get(profile.id) as { value: string } | undefined;
     const existing = row ? JSON.parse(row.value) as StoredLlmProfile : undefined;
@@ -484,7 +484,7 @@ export class Store {
     } else if (preserveExistingKey && existing?.encryptedApiKey && sameOrigin(profile.baseUrl, existing.baseUrl)) {
       encryptedApiKey = existing.encryptedApiKey;
       keyHint = existing.keyHint;
-    } else if (preserveExistingKey && fallback?.encryptedApiKey) {
+    } else if (preserveExistingKey && fallback?.encryptedApiKey && sameOrigin(profile.baseUrl, fallback.baseUrl)) {
       encryptedApiKey = fallback.encryptedApiKey;
       keyHint = fallback.keyHint;
     }

@@ -282,8 +282,13 @@ function importPNG(buffer: Buffer, result: ImportResult, source: string) {
   }
   for (const text of texts.values()) {
     if (!text.startsWith('json:')) continue;
-    try { const decoded = json(Buffer.from(text.slice(5), 'base64')); importJson(decoded, result, source); return; }
-    catch { warn(result, `${source}: SDStudio PNG 메타데이터를 읽지 못했습니다.`); }
+    const projectsBefore = result.projects.length;
+    const stylesBefore = result.styles.length;
+    try {
+      const decoded = json(Buffer.from(text.slice(5), 'base64'));
+      importJson(decoded, result, source);
+      if (result.projects.length > projectsBefore || result.styles.length > stylesBefore) return;
+    } catch { warn(result, `${source}: SDStudio PNG 메타데이터를 읽지 못했습니다.`); }
   }
   warn(result, `${source}: 캐릭터 카드/SDStudio 프리셋 메타데이터가 없는 일반 PNG입니다. 이미지 가져오기 기능을 사용해 주세요.`);
 }
@@ -474,9 +479,13 @@ function importNyoruFolderArchive(files: Archive, result: ImportResult, source: 
     importNyoruStylePreset(raw, result, styleSource);
     if (result.styles.length > before && rawId) styleIndexById.set(rawId, result.styles.length - 1);
   };
+  let recognizedFolder = false;
   if (folderEntry) {
     try {
       const folderMeta = object(json(folderEntry));
+      if (folderMeta && (object(folderMeta.folder) || typeof folderMeta.characterCount === 'number' || object(folderMeta.stylePreset) || array(folderMeta.stylePresets).length > 0)) {
+        recognizedFolder = true;
+      }
       for (const style of array(folderMeta?.stylePresets)) addStyle(style, `${source}/folder.json`);
       const style = object(folderMeta?.stylePreset);
       if (style) addStyle(style, `${source}/folder.json`);
@@ -558,7 +567,7 @@ function importNyoruFolderArchive(files: Archive, result: ImportResult, source: 
       warn(result, `${entry}: ${(error as Error).message}`);
     }
   }
-  return true;
+  return recognizedFolder || charEntries.length > 0;
 }
 
 function importArchive(files: Archive, result: ImportResult, source: string) {

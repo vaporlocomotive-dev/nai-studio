@@ -225,8 +225,8 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
     res.json(studio.store.accounts().find(a=>a.id===accountId));
   });
   app.delete('/api/accounts/:id',(req,res)=>{const accountId=String(req.params.id);if(studio.store.list<Job>('jobs').some(j=>j.status==='running'&&j.accountId===accountId))throw new StudioError('이 계정의 생성이 끝난 뒤 삭제해 주세요.');studio.store.remove('accounts',accountId);if(studio.store.meta('activeAccountId')===accountId)studio.store.setMeta('activeAccountId',studio.store.accounts().find(a=>a.enabled)?.id??null);res.json({ok:true});});
-  app.post('/api/accounts/:id/check',async(req,res)=>res.json(await studio.checkAccount(String(req.params.id))));
-  app.post('/api/accounts/:id/activate',(req,res)=>{const a=studio.store.accounts().find(a=>a.id===req.params.id);if(!a)throw new StudioError('계정을 찾을 수 없습니다.',404);studio.store.setMeta('activeAccountId',a.id);res.json(a);});
+  app.post('/api/accounts/:id/check',async(req,res)=>{const checked=await studio.checkAccount(String(req.params.id));if(!checked)throw new StudioError('계정을 찾을 수 없습니다.',404);res.json(checked);});
+  app.post('/api/accounts/:id/activate',(req,res)=>{const a=studio.store.accounts().find(a=>a.id===req.params.id);if(!a)throw new StudioError('계정을 찾을 수 없습니다.',404);if(!a.enabled)throw new StudioError('비활성화된 계정은 현재 계정으로 선택할 수 없습니다.',400);studio.store.setMeta('activeAccountId',a.id);res.json(a);});
   // Browser-only built-in Direct API AI Agent endpoints (strictly isolated from external MCP & /automation).
   const profileCreateSchema=createLlmProfileCreateSchema(options.port);
   const profilePatchSchema=createLlmProfilePatchSchema(options.port);
