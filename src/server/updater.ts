@@ -180,7 +180,9 @@ export async function checkGithubUpdate(rootDir: string, configuredRepo?: string
         releaseNotes: typeof data.body === 'string' ? data.body.slice(0, 4000) : null,
         publishedAt: data.published_at ?? null,
         zipAssetUrl: zipAsset?.browser_download_url ?? null,
-        zipAssetDigest: typeof zipAsset?.digest === 'string' ? zipAsset.digest : null,
+        zipAssetDigest: typeof zipAsset?.digest === 'string'
+          ? zipAsset.digest
+          : (zipAsset?.digest !== undefined && zipAsset?.digest !== null ? 'invalid' : null),
       };
       cached = { repo, at: Date.now(), result };
       return result;
@@ -353,7 +355,10 @@ export async function applyGithubUpdate(rootDir: string, configuredRepo?: string
       clearTimeout(timer);
     }
 
-    if (info.zipAssetDigest && /^sha256:[a-f0-9]{64}$/i.test(info.zipAssetDigest)) {
+    if (info.zipAssetDigest !== null && info.zipAssetDigest !== undefined) {
+      if (!/^sha256:[a-f0-9]{64}$/i.test(info.zipAssetDigest)) {
+        throw new Error('업데이트 파일 무결성(SHA-256) 메타데이터 형식이 올바르지 않습니다.');
+      }
       const expected = info.zipAssetDigest.slice(7).toLowerCase();
       const actual = createHash('sha256').update(zipBuffer).digest('hex');
       if (actual !== expected) throw new Error('업데이트 파일 무결성(SHA-256) 검증에 실패했습니다.');

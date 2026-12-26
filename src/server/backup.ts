@@ -898,7 +898,10 @@ export async function restoreStudioBackup(
     const wasPaused = store.paused;
     studio.pause();
     if (options.mode === 'replace') studio.abortActive();
-    await studio.waitUntilIdle();
+    if (!(await studio.waitUntilIdle())) {
+      store.paused = wasPaused;
+      throw new StudioError('진행 중인 생성 작업이 아직 종료되지 않아 백업 복원을 중단했습니다. 잠시 후 다시 시도해 주세요.', 409);
+    }
 
     const applySecrets = Boolean(manifest.includesSecrets && options.restoreSecrets !== false);
     const applySettings = options.mode === 'replace' || options.applySettings !== false;
