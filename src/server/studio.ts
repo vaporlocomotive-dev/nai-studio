@@ -1,6 +1,6 @@
 import { randomInt } from 'node:crypto';
-import { unlinkSync } from 'node:fs';
-import { readFile, writeFile, unlink } from 'node:fs/promises';
+import { constants as fsConstants, unlinkSync } from 'node:fs';
+import { lstat, open, writeFile, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import AdmZip from 'adm-zip';
 import sharp from 'sharp';
@@ -392,7 +392,7 @@ export class Studio {
     const createdAssets: Asset[] = [];
     try {
       for (const src of sources) {
-        const bytes = await readFile(this.assetPath(src.id));
+        const bytes = await this.readVerifiedAssetFile(src.id);
         createdAssets.push(await this.saveAsset(projectId, null, bytes, 'reference', src.filename || 'reference.png', false));
       }
       const mode = data.mode ?? 'character';
@@ -738,7 +738,7 @@ export class Studio {
       if (!account) { this.store.put('jobs',{...job,status:'waiting',error:'사용 가능한 Opus 계정 또는 할당량이 없습니다. 계정을 확인한 뒤 재개하세요.'}); this.store.paused=true; return; }
       let refs: Array<{ data: Buffer; strength: number; fidelity: number; mode: Reference['mode']; preferSameOutfit?: boolean }>;
       try {
-        refs = await Promise.all(job.references.map(async r=>({data:await readFile(this.assetPath(r.assetId)),strength:r.strength,fidelity:r.fidelity,mode:r.mode,preferSameOutfit:r.preferSameOutfit})));
+        refs = await Promise.all(job.references.map(async r=>({data:await this.readVerifiedAssetFile(r.assetId),strength:r.strength,fidelity:r.fidelity,mode:r.mode,preferSameOutfit:r.preferSameOutfit})));
       } catch (refErr) {
         this.store.put('jobs',{...job,status:'failed',error:refErr instanceof Error?refErr.message:'참조 레퍼런스 이미지를 찾을 수 없습니다.',completedAt:now()});
         this.store.pruneTerminalJobs(500);
@@ -797,6 +797,42 @@ export class Studio {
     const ext=path.extname(a.url).toLowerCase();
     if(!UUID_PATTERN.test(a.id)||!ALLOWED_IMAGE_EXTENSIONS.has(ext))throw new StudioError('허용되지 않은 이미지 파일 경로입니다.',400);
     return resolveInsideDir(this.store.assetsDir,`${a.id}${ext}`);
+  }
+  private async readVerifiedAssetFile(assetId: string): Promise<Buffer> {
+    const candidate = this.assetPath(assetId);
+    let realFile: string;
+    try {
+      realFile = await assertRealFileInsideDir(this.store.assetsDir, candidate);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw error;
+      throw new StudioError('허용되지 않은 에셋 파일 경로입니다.', 403);
+    }
+    const expectedStat = await lstat(realFile);
+    if (expectedStat.isSymbolicLink() || !expectedStat.isFile()) {
+      throw new StudioError('허용되지 않은 에셋 파일 경로입니다.', 403);
+    }
+    const handle = await open(realFile, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
+    try {
+      const info = await handle.stat();
+      if (!info.isFile() || info.dev !== expectedStat.dev || info.ino !== expectedStat.ino) {
+        throw new StudioError('에셋 파일이 읽는 도중 변경되었습니다. 다시 시도하세요.', 409);
+      }
+      if (info.size > 32 * 1024 * 1024) {
+        throw new StudioError('이미지 파일 크기는 32MB 이하여야 합니다.', 413);
+      }
+      const buffer = Buffer.alloc(info.size);
+      let offset = 0;
+      while (offset < buffer.length) {
+        const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
+        if (!bytesRead) throw new StudioError('에셋 파일이 읽는 도중 변경되었습니다. 다시 시도하세요.', 409);
+        offset += bytesRead;
+      }
+      const tail = await handle.read(Buffer.alloc(1), 0, 1, offset);
+      if (tail.bytesRead) throw new StudioError('에셋 파일이 읽는 도중 변경되었습니다. 다시 시도하세요.', 409);
+      return buffer;
+    } finally {
+      await handle.close();
+    }
   }
   async saveAsset(projectId:string,presetId:string|null,buffer:Buffer,kind:Asset['kind'],filename:string,attach=true,generation?:Asset['generation'],stale=false,guard?:{projectRevision:number;presetRevision:number;jobId:string}):Promise<Asset> {
     if (buffer.length > 32 * 1024 * 1024) throw new StudioError('이미지 파일 크기는 32MB 이하여야 합니다.', 413);
@@ -1033,9 +1069,10 @@ export class Studio {
         if (!asset) continue;
         let buf: Buffer;
         try {
-          buf = await readFile(this.assetPath(asset.id));
-        } catch { /* skip missing asset file */
-          continue;
+          buf = await this.readVerifiedAssetFile(asset.id);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
+          throw err;
         }
         const ext = path.extname(asset.url).toLowerCase();
         if (!ALLOWED_IMAGE_EXTENSIONS.has(ext)) continue;
@@ -1052,9 +1089,10 @@ export class Studio {
         if (!asset) continue;
         let buf: Buffer;
         try {
-          buf = await readFile(this.assetPath(asset.id));
-        } catch { /* skip missing reference file */
-          continue;
+          buf = await this.readVerifiedAssetFile(asset.id);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
+          throw err;
         }
         const ext = path.extname(asset.url).toLowerCase();
         if (!ALLOWED_IMAGE_EXTENSIONS.has(ext)) continue;
