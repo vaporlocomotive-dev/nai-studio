@@ -75,30 +75,40 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
   const [topPromptSaved, setTopPromptSaved] = useState(false);
   const topPromptRef = useRef(topSystemPrompt); topPromptRef.current = topSystemPrompt;
   const profilesRef = useRef<LlmProfile[]>(profiles); profilesRef.current = profiles;
-  const [testingId, setTestingId] = useState<string | null>(null);
+  const editingIdRef = useRef<string | null>(editingId); editingIdRef.current = editingId;
+  const mountedRef = useRef(true);
+  const loadSeqRef = useRef(0);
+  const [testingIds, setTestingIds] = useState<Set<string>>(() => new Set());
   const [testResults, setTestResults] = useState<Record<string, { ok: boolean; text: string }>>({});
   const task = useTask(refresh);
   const allowMcpAgentCall = Boolean(state.settings.allowMcpAgentCall);
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
   useEffect(() => { if (!topPromptDirty) setTopSystemPrompt(state.settings.agentSystemPrompt ?? ''); }, [state.settings.agentSystemPrompt, topPromptDirty]);
 
   const loadProfiles = async (): Promise<LlmProfile[] | undefined> => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     try {
       const list = await api<LlmProfile[]>('/api/llm/profiles');
+      if (!mountedRef.current || seq !== loadSeqRef.current) return undefined;
       profilesRef.current = list;
       setProfiles(list);
       return list;
     } catch (error) {
-      task.setError(errorMessage(error));
+      if (mountedRef.current && seq === loadSeqRef.current) task.setError(errorMessage(error));
       return undefined;
     } finally {
-      setLoading(false);
+      if (mountedRef.current && seq === loadSeqRef.current) setLoading(false);
     }
   };
 
   useEffect(() => {
-    void loadProfiles().then(list => { if (list && !editingId) setIsDefault(list.length === 0); });
+    void loadProfiles().then(list => { if (mountedRef.current && list && !editingIdRef.current) setIsDefault(list.length === 0); });
   }, []);
 
   const resetForm = (profileCount = profilesRef.current.length) => {
@@ -150,6 +160,7 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
 
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
+    if (task.busy) return;
     await task.run(async () => {
       const sharedTuning = {
         serviceTier,
@@ -183,26 +194,37 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
         });
       }
       const list = await loadProfiles();
-      resetForm(list ? list.length : profilesRef.current.length);
+      if (mountedRef.current && list) resetForm(list.length);
     });
   };
 
   const testProfile = async (profileId: string) => {
-    setTestingId(profileId);
-    task.setError(null);
+    if (testingIds.has(profileId)) return;
+    setTestingIds(prev => { const next = new Set(prev); next.add(profileId); return next; });
     try {
       const res = await api<{ ok: boolean; reply: string; usage: { totalTokens: number } }>(`/api/llm/profiles/${profileId}/test`, 'POST', {});
-      setTestResults(prev => ({
-        ...prev,
-        [profileId]: { ok: true, text: `연결 성공 (“${res.reply.slice(0, 40)}” · ${res.usage.totalTokens.toLocaleString()} 토큰)` },
-      }));
+      if (mountedRef.current && profilesRef.current.some(p => p.id === profileId)) {
+        setTestResults(prev => ({
+          ...prev,
+          [profileId]: { ok: true, text: `연결 성공 (“${res.reply.slice(0, 40)}” · ${res.usage.totalTokens.toLocaleString()} 토큰)` },
+        }));
+      }
     } catch (error) {
-      setTestResults(prev => ({
-        ...prev,
-        [profileId]: { ok: false, text: errorMessage(error) },
-      }));
+      if (mountedRef.current && profilesRef.current.some(p => p.id === profileId)) {
+        setTestResults(prev => ({
+          ...prev,
+          [profileId]: { ok: false, text: errorMessage(error) },
+        }));
+      }
     } finally {
-      setTestingId(null);
+      if (mountedRef.current) {
+        setTestingIds(prev => {
+          if (!prev.has(profileId)) return prev;
+          const next = new Set(prev);
+          next.delete(profileId);
+          return next;
+        });
+      }
     }
   };
 
@@ -255,7 +277,8 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
           onClick={() => void task.run(async () => {
             const submitted = topSystemPrompt;
             await api('/api/settings', 'POST', { agentSystemPrompt: submitted });
-            if (topPromptRef.current === submitted) {
+            await refresh();
+            if (mountedRef.current && topPromptRef.current === submitted) {
               setTopPromptDirty(false);
               setTopPromptSaved(true);
             }
@@ -298,7 +321,7 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
           </div>
           {result && <p className={result.ok ? 'llm-test-ok' : 'error-text'}>{result.text}</p>}
           <div className="button-row">
-            <Button busy={testingId === profile.id} onClick={() => void testProfile(profile.id)}>
+            <Button busy={testingIds.has(profile.id)} onClick={() => void testProfile(profile.id)}>
               <PlugZap size={15} />연결 테스트
             </Button>
             {!profile.isDefault && (
@@ -312,10 +335,19 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
             <Button disabled={task.busy} onClick={() => startEdit(profile)}>
               <Pencil size={15} />수정
             </Button>
-            <IconButton label={`${profile.name} API 프로필 삭제`} onClick={() => void task.run(async () => {
+            <IconButton label={`${profile.name} API 프로필 삭제`} disabled={task.busy || testingIds.has(profile.id)} onClick={() => void task.run(async () => {
               await api(`/api/llm/profiles/${profile.id}`, 'DELETE');
+              if (mountedRef.current) {
+                setTestResults(prev => {
+                  if (!(profile.id in prev)) return prev;
+                  const next = { ...prev };
+                  delete next[profile.id];
+                  return next;
+                });
+              }
               const list = await loadProfiles();
-              if (editingId === profile.id) resetForm(list ? list.length : profilesRef.current.length);
+              if (!mountedRef.current) return;
+              if (editingIdRef.current === profile.id) resetForm(list ? list.length : profilesRef.current.length);
               else if (list && list.length === 0) setIsDefault(true);
             })}>
               <Trash2 size={16} />
@@ -328,7 +360,7 @@ export function LlmSettingsPanel({ state, refresh }: { state: StudioState; refre
     <form className="form-section" onSubmit={event => void handleSubmit(event)}>
       <div className="section-heading">
         <h3>{editingId ? 'AI API 프로필 수정' : '새 AI API 프로필 추가'}</h3>
-        {editingId && <Button variant="ghost" onClick={() => resetForm()}><X size={14} />수정 취소</Button>}
+        {editingId && <Button variant="ghost" disabled={task.busy} onClick={() => resetForm()}><X size={14} />수정 취소</Button>}
       </div>
 
       <div className="llm-preset-chips" role="group" aria-label="빠른 API 프리셋">

@@ -126,12 +126,14 @@ export function BackupPanel({
         label="이전 후보·히스토리 이미지까지 모두 포함"
         hint="끄면 현재 채택된 대표 이미지와 레퍼런스만 담아 용량을 줄여요."
         checked={includeHistoryAssets}
+        disabled={anyBusy}
         onChange={value => { setIncludeHistoryAssets(value); setExportNotice(null); }}
       />
       <Toggle
         label="계정 토큰 · 내장 AI API 키 포함 (내 PC / Docker 이전 전용)"
         hint="켜면 NovelAI 계정 토큰과 내장 LLM API 키가 백업 ZIP에 평문으로 담겨 다른 OS·컨테이너로 옮길 때 다시 입력하지 않아도 돼요."
         checked={includeSecrets}
+        disabled={anyBusy}
         onChange={value => { setIncludeSecrets(value); setExportNotice(null); }}
       />
       {includeSecrets && (

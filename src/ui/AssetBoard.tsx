@@ -33,7 +33,7 @@ export function AssetBoard({ project, presets, state, inspectedId, tileSize = 'm
   const [lightboxPresetId, setLightboxPresetId] = useState<string | null>(null);
   const [notice, setNotice] = useState(''); const task = useTask(refresh);
   const [confirmDeletePresets, setConfirmDeletePresets] = useState<string[] | null>(null);
-  const [copyFallback, setCopyFallback] = useState<string | null>(null), [copying, setCopying] = useState(false);
+  const [copyFallback, setCopyFallback] = useState<string | null>(null), [copying, setCopying] = useState(false), [generating, setGenerating] = useState(false);
   const onSelection = useRef(onAssetSelectionChange); onSelection.current = onAssetSelectionChange;
   const onPresetSel = useRef(onPresetSelectionChange); onPresetSel.current = onPresetSelectionChange;
   const displayedIds = presets.map(preset => preset.id), displayedKey = displayedIds.join(',');
@@ -120,10 +120,15 @@ export function AssetBoard({ project, presets, state, inspectedId, tileSize = 'm
     if (event.key === 'Delete' && selectedAssetIds.length && !task.busy) { event.preventDefault(); void removeImages(selectedAssetIds); }
   }
   async function generate(ids: string[]) {
-    setMenu(null); setNotice('');
-    await onRequestGenerate({ projectIds: [project.id], presetIds: ids, force: true }, result => {
-      setNotice(`${result.queued}개 프리셋을 생성 대기열에 추가했어요.`);
-    });
+    if (generating || task.busy) return;
+    setMenu(null); setNotice(''); setGenerating(true);
+    try {
+      await onRequestGenerate({ projectIds: [project.id], presetIds: ids, force: true }, result => {
+        setNotice(`${result.queued}개 프리셋을 생성 대기열에 추가했어요.`);
+      });
+    } finally {
+      setGenerating(false);
+    }
   }
   async function addToReferences(ids: string[]) {
     setMenu(null); setNotice(''); if (!ids.length) return;
@@ -165,7 +170,7 @@ export function AssetBoard({ project, presets, state, inspectedId, tileSize = 'm
         <button className="selection-clear" onClick={() => updateSelection(new Set())}><X size={13} />해제</button>
       </div>
       <div className="selection-buttons">
-        <Button variant="ghost" busy={task.busy} disabled={!generatable([...selected])} onClick={() => void generate([...selected])}><Play size={14} />선택 생성</Button>
+        <Button variant="ghost" busy={task.busy || generating} disabled={!generatable([...selected])} onClick={() => void generate([...selected])}><Play size={14} />선택 생성</Button>
         <Button variant="ghost" busy={task.busy} disabled={!selectedAssetIds.length} onClick={() => void addToReferences(selectedAssetIds)}><ImagePlus size={14} />레퍼런스에 추가</Button>
         <Button variant="ghost" disabled={!selectedAssetIds.length} onClick={() => exportImages(selectedAssetIds)}><ArrowDownToLine size={14} />WebP 내보내기</Button>
         <Button variant="ghost" busy={copying} disabled={!selectedAssetIds.length || task.busy} title="선택한 이미지의 수정 요청문을 복사해요. Codex 채팅에 붙여넣어 보내세요." onClick={() => void requestCodex(selectedAssetIds)}><Copy size={14} />Codex 수정</Button>

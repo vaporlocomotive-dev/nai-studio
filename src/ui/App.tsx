@@ -297,7 +297,7 @@ export function App() {
     void task.run(async () => { await api(`/api/projects/${id}`, 'DELETE'); setSelectedProjectId(current => current === id ? '' : current); });
   };
   const requestGenerate: RequestGenerateFn = async (payload, onQueued) => {
-    if (!state) return false;
+    if (!state || task.busy) return false;
     const targets = payload.projectIds ? state.projects.filter(p => payload.projectIds!.includes(p.id)) : state.projects;
     const refsCount = targets.reduce((sum, p) => sum + p.references.filter(r => r.enabled).length, 0);
     if (refsCount > 0 && !isSkipReferenceAnlasConfirm()) {
