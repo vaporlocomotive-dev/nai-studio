@@ -202,6 +202,64 @@ test('malformed studio-backup.json fails closed and never persists raw backup ZI
   assert.equal(store.list('projects').length, 0);
 });
 
+test('uppercase and nested studio-backup.json never persist raw backup ZIPs to data/imports', async t => {
+  const { store, studio } = await fixture(t);
+
+  // 1. Malformed uppercase STUDIO-BACKUP.JSON fails closed and does not fall through to card.json
+  const badUpperZip = new AdmZip();
+  badUpperZip.addFile('STUDIO-BACKUP.JSON', Buffer.from('{"format":"nyoru-studio-backup","secret":"sk-NEVER-PERSIST"', 'utf8'));
+  badUpperZip.addFile('card.json', Buffer.from(JSON.stringify({
+    spec: 'chara_card_v3',
+    data: { name: 'ShouldNotImport', description: 'desc' },
+  }), 'utf8'));
+  await assert.rejects(() => parseImport('upper-bad.zip', badUpperZip.toBuffer()));
+  await assert.rejects(() => studio.importFile('upper-bad.zip', badUpperZip.toBuffer()));
+  assert.equal((await readdir(store.importsDir)).length, 0);
+  assert.equal(store.list('projects').length, 0);
+
+  // 2. Valid mixed-case STUDIO-BACKUP.JSON imports safely without falling through to card.json or persisting raw ZIP
+  const validUpperZip = new AdmZip();
+  validUpperZip.addFile('Studio-Backup.Json', Buffer.from(JSON.stringify({
+    format: 'nyoru-studio-backup',
+    version: 1,
+    includesSecrets: true,
+    accounts: [{ id: 'acc-1', name: 'Secret', token: 'pst-NEVER-PERSIST-TOKEN' }],
+    styles: [],
+    projects: [{ id: 'p-1', name: 'BackupChar', exportName: 'backup_char', sheet: 'sheet', presets: [], references: [] }],
+    assets: [],
+  }), 'utf8'));
+  validUpperZip.addFile('card.json', Buffer.from(JSON.stringify({
+    spec: 'chara_card_v3',
+    data: { name: 'CardShouldNotImport', description: 'desc' },
+  }), 'utf8'));
+  const upperParsed = await parseImport('upper-valid.zip', validUpperZip.toBuffer());
+  assert.equal(upperParsed.skipRawArchive, true);
+  assert.deepEqual(upperParsed.projects.map(p => p.name), ['BackupChar']);
+  await studio.importFile('upper-valid.zip', validUpperZip.toBuffer());
+  assert.equal((await readdir(store.importsDir)).length, 0);
+
+  // 3. Nested sub/studio-backup.json alongside card.json still skips persisting the raw ZIP
+  const nestedZip = new AdmZip();
+  nestedZip.addFile('nested/studio-backup.json', Buffer.from(JSON.stringify({
+    format: 'nyoru-studio-backup',
+    version: 1,
+    includesSecrets: true,
+    accounts: [{ id: 'acc-2', name: 'Secret', token: 'pst-NESTED-NEVER-PERSIST' }],
+    styles: [],
+    projects: [],
+    assets: [],
+  }), 'utf8'));
+  nestedZip.addFile('nested/card.json', Buffer.from(JSON.stringify({
+    spec: 'chara_card_v3',
+    data: { name: 'NestedCard', description: 'desc' },
+  }), 'utf8'));
+  const nestedParsed = await parseImport('nested.zip', nestedZip.toBuffer());
+  assert.equal(nestedParsed.skipRawArchive, true);
+  await studio.importFile('nested.zip', nestedZip.toBuffer());
+  const nestedImports = await readdir(store.importsDir);
+  assert.ok(!nestedImports.some(name => name.toLowerCase().endsWith('.zip')), `raw nested backup ZIP must not be persisted: ${nestedImports.join(', ')}`);
+});
+
 test('MCP delete_presets advertises destructiveHint: true and rejects empty preset selection', async t => {
   const calls: Array<{ tool: string; args: unknown }> = [];
   const server = createStudioMcpServer(async (tool, args) => {
