@@ -1,5 +1,5 @@
 import type { CharacterDesignInput, Model, Settings } from '../shared/types.js';
-import { validateAgentTags } from './validation.js';
+import { TagPolicyError, validateAgentTags } from './validation.js';
 
 type PromptPlan = {
   targetModel: Model;
@@ -80,5 +80,5 @@ export function inspectPromptPlan(plan: PromptPlan, settings: Settings): PromptI
 
 export function validatePromptPlan(plan: PromptPlan, settings: Settings): void {
   const errors = inspectPromptPlan(plan, settings).filter(issue => issue.severity === 'error');
-  if (errors.length) throw new Error(errors.map(issue => `${issue.field}: ${issue.message}`).join('\n'));
+  if (errors.length) throw new TagPolicyError(errors.map(issue => `${issue.field}: ${issue.message}`).join('\n'));
 }

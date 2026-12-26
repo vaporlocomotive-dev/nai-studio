@@ -142,7 +142,11 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
     : loadHexToken(studio.store.dataDir,'mcp-token','MCP 연결 인증 파일이 손상되었습니다.');
   if(!automationToken)throw new Error('자동화 인증 토큰이 비어 있습니다.');
   const llmAgent=options.llmAgent??new LlmAgentManager({selfPort:options.port});
-  const httpMcp=createHttpMcp(studio.store.dataDir,(tool,args)=>runAutomation(studio,tool,args,llmAgent,'http'));
+  let restoreInProgress=false;
+  const httpMcp=createHttpMcp(studio.store.dataDir,(tool,args)=>{
+    if(restoreInProgress)throw new StudioError('백업 복원이 진행 중입니다. 복원이 끝난 뒤 다시 시도해 주세요.',409);
+    return runAutomation(studio,tool,args,llmAgent,'http');
+  });
   app.disable('x-powered-by');
   app.use((req,res,next)=>{
     const host=/^(127\.0\.0\.1|localhost|\[::1\])(?::([1-9][0-9]{0,4}))?$/i.exec(req.headers.host??'');
@@ -164,7 +168,6 @@ export function createApp(studio: Studio, options: { port?: number; automationTo
   app.use(express.json({limit:'12mb'}));
   app.get('/api/health',(_req,res)=>res.json({ok:true,name:'Nyoru Studio',version:PKG_VERSION}));
   app.get('/api/session',(_req,res)=>res.json({csrfToken:csrf}));
-  let restoreInProgress=false;
   app.use('/api',(req,res,next)=>{if(['GET','HEAD','OPTIONS'].includes(req.method))return next();if(!sameSecret(req.get('x-studio-csrf')??'',csrf)){res.setHeader('X-Studio-Csrf-Error','1');return res.status(403).json({error:'화면 연결이 만료되었습니다. 새로고침해 주세요.'});}if(restoreInProgress&&req.path!=='/backup/restore')return res.status(409).json({error:'백업 복원이 진행 중입니다. 복원이 끝난 뒤 다시 시도해 주세요.'});next();});
   app.get('/api/state',(req,res)=>{
     const ver=`${bootId}:${studio.store.stateVersion}`;

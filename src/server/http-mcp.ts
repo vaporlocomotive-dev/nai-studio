@@ -2,6 +2,7 @@ import express, { type Request, type Response } from 'express';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { ZodError } from 'zod';
 import { StudioError } from './studio.js';
+import { TagPolicyError } from './validation.js';
 import { createStudioMcpServer, studioMcpResult } from './mcp-server.js';
 import { loadHexToken, redactSecrets, sameSecret } from './security.js';
 
@@ -59,7 +60,7 @@ export function createHttpMcp(dataDir: string, dispatch: (tool: string, args: un
       try { return studioMcpResult(tool, await dispatch(tool, args)); }
       catch (error) {
         const rawMessage = error instanceof ZodError ? error.issues.map(issue => `${issue.path.join('.')}: ${issue.message}`).join('\n')
-          : error instanceof StudioError ? error.message : '작업을 처리하지 못했습니다. Nyoru Studio에서 상태를 확인하세요.';
+          : error instanceof StudioError || error instanceof TagPolicyError ? error.message : '작업을 처리하지 못했습니다. Nyoru Studio에서 상태를 확인하세요.';
         return studioMcpResult(tool, { error: redactSecrets(rawMessage, [token]) }, true);
       }
     }, 'http');

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Check, Copy, FilePenLine } from 'lucide-react';
 import type { Asset, Model, Preset, Project } from '../shared/types';
 import { api } from './api';
@@ -21,7 +21,8 @@ export function useDesignState(project?: Project, model?: Model) {
     if (syncStatus !== 'checking' || !project?.design) { setStatus(syncStatus); return; }
     setStatus('checking');
     const expected = project.design.sourceSheetHash;
-    void crypto.subtle.digest('SHA-256', new TextEncoder().encode(project.sheet)).then(hash => {
+    if (!globalThis.crypto?.subtle) { setStatus('outdated'); return; }
+    void globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(project.sheet)).then(hash => {
       if (cancelled) return;
       const actual = Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('');
       setStatus(actual === expected ? 'ready' : 'outdated');
@@ -41,13 +42,37 @@ export function isOutdatedAsset(asset: Asset | undefined, project: Project, pres
 
 export function DesignRequestButton({ project, variant = 'default' }: { project: Project; variant?: 'default' | 'primary' | 'ghost' }) {
   const task = useTask(); const [copied, setCopied] = useState(false); const [fallback, setFallback] = useState<string | null>(null);
-  useEffect(() => { setCopied(false); setFallback(null); }, [project.id]);
-  return <div className="design-request-control"><Button variant={variant} busy={task.busy} onClick={() => void task.run(async () => {
-    const brief = await api<{ request: string }>(`/api/projects/${project.id}/design-brief`);
-    if (!brief.request) throw new Error('디자인 요청을 불러오지 못했어요.');
-    try { await navigator.clipboard.writeText(brief.request); setCopied(true); setTimeout(() => setCopied(false), 3500); }
-    catch { setFallback(brief.request); }
-  })}>{copied ? <Check size={16} /> : <Copy size={16} />}{copied ? '복사됨 · Codex에 붙여넣기' : '디자인 요청 복사'}</Button><ErrorNotice message={task.error} />
+  const requestSeqRef = useRef(0), mountedRef = useRef(true), timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (timerRef.current) clearTimeout(timerRef.current);
+    };
+  }, []);
+  useEffect(() => {
+    requestSeqRef.current += 1;
+    if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null; }
+    setCopied(false); setFallback(null); task.setError(null);
+  }, [project.id]);
+  return <div className="design-request-control"><Button variant={variant} busy={task.busy} onClick={() => {
+    if (task.busy) return;
+    const seq = ++requestSeqRef.current;
+    const targetProjectId = project.id;
+    void task.run(async () => {
+      const brief = await api<{ request: string }>(`/api/projects/${targetProjectId}/design-brief`);
+      if (!mountedRef.current || seq !== requestSeqRef.current) return;
+      if (!brief.request) throw new Error('디자인 요청을 불러오지 못했어요.');
+      try {
+        await navigator.clipboard.writeText(brief.request);
+        if (!mountedRef.current || seq !== requestSeqRef.current) return;
+        setCopied(true);
+        if (timerRef.current) clearTimeout(timerRef.current);
+        timerRef.current = setTimeout(() => { timerRef.current = null; if (mountedRef.current) setCopied(false); }, 3500);
+      }
+      catch { if (mountedRef.current && seq === requestSeqRef.current) setFallback(brief.request); }
+    });
+  }}>{copied ? <Check size={16} /> : <Copy size={16} />}{copied ? '복사됨 · Codex에 붙여넣기' : '디자인 요청 복사'}</Button><ErrorNotice message={task.error} />
     {fallback && <Dialog title="Codex에 디자인 요청하기" subtitle="요청문을 복사해 연결된 Codex 채팅에 붙여 넣으세요." onClose={() => setFallback(null)}><div className="stack"><textarea className="design-request-text" readOnly rows={12} value={fallback} aria-label="디자인 요청문" onFocus={event => event.target.select()} /><CopyButton value={fallback} /></div></Dialog>}
   </div>;
 }
