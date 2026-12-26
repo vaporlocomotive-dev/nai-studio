@@ -353,7 +353,10 @@ export async function applyGithubUpdate(rootDir: string, configuredRepo?: string
       clearTimeout(timer);
     }
 
-    if (info.zipAssetDigest && /^sha256:[a-f0-9]{64}$/i.test(info.zipAssetDigest)) {
+    if (info.zipAssetDigest) {
+      if (!/^sha256:[a-f0-9]{64}$/i.test(info.zipAssetDigest)) {
+        throw new Error('지원하지 않거나 올바르지 않은 업데이트 파일 무결성(digest) 형식입니다.');
+      }
       const expected = info.zipAssetDigest.slice(7).toLowerCase();
       const actual = createHash('sha256').update(zipBuffer).digest('hex');
       if (actual !== expected) throw new Error('업데이트 파일 무결성(SHA-256) 검증에 실패했습니다.');
