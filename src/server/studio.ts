@@ -800,21 +800,28 @@ export class Studio {
   }
   private async readVerifiedAssetFile(assetId: string): Promise<Buffer> {
     const candidate = this.assetPath(assetId);
-    let realFile: string;
+    let expectedStat: Awaited<ReturnType<typeof lstat>>;
+    let handle: Awaited<ReturnType<typeof open>>;
     try {
-      realFile = await assertRealFileInsideDir(this.store.assetsDir, candidate);
+      const realFile = await assertRealFileInsideDir(this.store.assetsDir, candidate);
+      expectedStat = await lstat(realFile);
+      if (expectedStat.isSymbolicLink() || !expectedStat.isFile() || expectedStat.nlink > 1) {
+        throw new StudioError('허용되지 않은 에셋 파일 경로입니다.', 403);
+      }
+      handle = await open(realFile, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw error;
+      if (error instanceof StudioError) throw error;
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        throw Object.assign(new StudioError('에셋 파일을 찾을 수 없습니다.', 404), { code: 'ENOENT' });
+      }
       throw new StudioError('허용되지 않은 에셋 파일 경로입니다.', 403);
     }
-    const expectedStat = await lstat(realFile);
-    if (expectedStat.isSymbolicLink() || !expectedStat.isFile()) {
-      throw new StudioError('허용되지 않은 에셋 파일 경로입니다.', 403);
-    }
-    const handle = await open(realFile, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
     try {
       const info = await handle.stat();
-      if (!info.isFile() || info.dev !== expectedStat.dev || info.ino !== expectedStat.ino) {
+      if (!info.isFile() || info.nlink > 1) {
+        throw new StudioError('허용되지 않은 에셋 파일 경로입니다.', 403);
+      }
+      if (info.dev !== expectedStat.dev || info.ino !== expectedStat.ino) {
         throw new StudioError('에셋 파일이 읽는 도중 변경되었습니다. 다시 시도하세요.', 409);
       }
       if (info.size > 32 * 1024 * 1024) {
@@ -830,8 +837,11 @@ export class Studio {
       const tail = await handle.read(Buffer.alloc(1), 0, 1, offset);
       if (tail.bytesRead) throw new StudioError('에셋 파일이 읽는 도중 변경되었습니다. 다시 시도하세요.', 409);
       return buffer;
+    } catch (error) {
+      if (error instanceof StudioError) throw error;
+      throw new StudioError('허용되지 않은 에셋 파일 경로입니다.', 403);
     } finally {
-      await handle.close();
+      await handle.close().catch(() => {});
     }
   }
   async saveAsset(projectId:string,presetId:string|null,buffer:Buffer,kind:Asset['kind'],filename:string,attach=true,generation?:Asset['generation'],stale=false,guard?:{projectRevision:number;presetRevision:number;jobId:string}):Promise<Asset> {

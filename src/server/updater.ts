@@ -330,6 +330,13 @@ export async function applyGithubUpdate(rootDir: string, configuredRepo?: string
     if (!info.updateAvailable || !info.latestVersion) throw new Error('적용할 새 업데이트가 없습니다.');
     if (!info.zipAssetUrl) throw new Error('Release에 배포용 .zip 파일이 첨부되어 있지 않습니다. GitHub 페이지에서 직접 내려받아 주세요.');
     const currentUrl = assertTrustedGithubReleaseAssetUrl(info.zipAssetUrl, info.repo);
+    if (!info.zipAssetDigest || !info.zipAssetDigest.trim()) {
+      throw new Error('업데이트 파일 무결성(SHA-256 digest) 정보가 없어 자동 업데이트를 진행할 수 없습니다.');
+    }
+    if (!/^sha256:[a-f0-9]{64}$/i.test(info.zipAssetDigest)) {
+      throw new Error('지원하지 않거나 올바르지 않은 업데이트 파일 무결성(digest) 형식입니다.');
+    }
+    const expected = info.zipAssetDigest.slice(7).toLowerCase();
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 30000);
@@ -353,14 +360,8 @@ export async function applyGithubUpdate(rootDir: string, configuredRepo?: string
       clearTimeout(timer);
     }
 
-    if (info.zipAssetDigest) {
-      if (!/^sha256:[a-f0-9]{64}$/i.test(info.zipAssetDigest)) {
-        throw new Error('지원하지 않거나 올바르지 않은 업데이트 파일 무결성(digest) 형식입니다.');
-      }
-      const expected = info.zipAssetDigest.slice(7).toLowerCase();
-      const actual = createHash('sha256').update(zipBuffer).digest('hex');
-      if (actual !== expected) throw new Error('업데이트 파일 무결성(SHA-256) 검증에 실패했습니다.');
-    }
+    const actual = createHash('sha256').update(zipBuffer).digest('hex');
+    if (actual !== expected) throw new Error('업데이트 파일 무결성(SHA-256) 검증에 실패했습니다.');
 
     const filesWritten = applyUpdateZipBuffer(zipBuffer, rootDir);
     cached = null;
