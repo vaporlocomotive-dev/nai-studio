@@ -359,8 +359,8 @@ function importNyoruStylePreset(raw: JsonObject, result: ImportResult, source: s
   });
 }
 
-function importNyoruStudioBackupArchive(files: Archive, result: ImportResult, source: string) {
-  const manifest = object(json(files.get('studio-backup.json')!));
+function importNyoruStudioBackupArchive(files: Archive, result: ImportResult, source: string, manifestKey = 'studio-backup.json') {
+  const manifest = object(json(files.get(manifestKey)!));
   if (!manifest || str(manifest.format) !== 'nyoru-studio-backup') return false;
   // Never persist raw full-backup ZIPs in data/imports/ because they may contain plaintext secrets.
   result.skipRawArchive = true;
@@ -456,7 +456,7 @@ function importNyoruStudioBackupArchive(files: Archive, result: ImportResult, so
       ...(object(p.design) ? { design: object(p.design) as unknown as CharacterDesign } : {}),
       presets,
       images,
-      source: `${source}/studio-backup.json`,
+      source: `${source}/${manifestKey}`,
     });
   }
 
@@ -571,11 +571,14 @@ function importNyoruFolderArchive(files: Archive, result: ImportResult, source: 
 }
 
 function importArchive(files: Archive, result: ImportResult, source: string) {
-  if (files.has('studio-backup.json')) {
+  const backupKey = [...files.keys()].find(name => name.toLowerCase() === 'studio-backup.json');
+  const hasNestedBackup = [...files.keys()].some(name => /\/studio-backup\.json$/iu.test(name));
+  if (hasNestedBackup) result.skipRawArchive = true;
+  if (backupKey) {
     const prevSkipRawArchive = result.skipRawArchive;
     result.skipRawArchive = true;
     try {
-      if (importNyoruStudioBackupArchive(files, result, source)) {
+      if (importNyoruStudioBackupArchive(files, result, source, backupKey)) {
         if (!result.projects.length && !result.styles.length) warn(result, `${source}: 인식할 수 있는 프로젝트/카드/그림체가 없습니다. 결과 이미지 전용 ZIP/TAR는 이미지 가져오기를 사용해 주세요.`);
         return;
       }
