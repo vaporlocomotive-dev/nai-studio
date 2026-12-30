@@ -2,6 +2,7 @@ import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, rmSync, symlinkSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
@@ -467,6 +468,7 @@ test('tag lookup, prompt-policy, validation, and updater handle false positives 
   updateZip.addFile('dictionaries/sample.txt', Buffer.from('1girl [general | 1]\n'));
   updateZip.addFile('presets/Nyoru-Studio-preset.risup', Buffer.from('preset'));
   const zipBytes = updateZip.toBuffer();
+  const zipDigest = `sha256:${createHash('sha256').update(zipBytes).digest('hex')}`;
 
   const origFetch = globalThis.fetch;
   t.after(() => { globalThis.fetch = origFetch; });
@@ -475,7 +477,7 @@ test('tag lookup, prompt-policy, validation, and updater handle false positives 
     if (u.includes('/releases/latest')) {
       return new Response(JSON.stringify({
         tag_name: 'v0.3.12',
-        assets: [{ name: 'nyoru-studio.zip', browser_download_url: `https://github.com/${DEFAULT_SETTINGS.githubRepo}/releases/download/v0.3.12/nyoru-studio.zip` }],
+        assets: [{ name: 'nyoru-studio.zip', browser_download_url: `https://github.com/${DEFAULT_SETTINGS.githubRepo}/releases/download/v0.3.12/nyoru-studio.zip`, digest: zipDigest }],
       }), { status: 200, headers: { 'Content-Type': 'application/json' } });
     }
     if (u.endsWith('nyoru-studio.zip')) {
