@@ -1020,6 +1020,7 @@ export class Studio {
       filePath: await assertRealFileInsideDir(this.store.assetsDir, item.filePath).catch(() => {
         throw new StudioError('허용되지 않은 에셋 파일 경로입니다.', 403);
       }),
+      readBuffer: () => this.readVerifiedAssetFile(item.asset.id),
     })));
     return createExport(verifiedItems,{quality:settings.exportQuality,maxSide:settings.exportMaxSide,...options},this.store.exportsDir);
   }
