@@ -93,7 +93,7 @@ export async function assertSafeLocalImportPath(filename: string, studio: Studio
   return real;
 }
 
-async function readLocalImage(filename: string, maxBytes = MAX_FILE_BYTES, studio?: Studio) {
+async function readLocalImage(filename: string, maxBytes = MAX_FILE_BYTES, studio?: Studio, rejectHardlinks = false) {
   assertNoNullByte(filename);
   if (isDisallowedLocalPath(filename)) throw new StudioError('이미지는 이 PC의 절대 파일 경로로 지정하세요.');
   if (!/\.(png|jpe?g|webp)$/i.test(filename)) throw new StudioError('PNG, JPEG, WebP 이미지 파일만 가져올 수 있습니다.');
@@ -111,9 +111,15 @@ async function readLocalImage(filename: string, maxBytes = MAX_FILE_BYTES, studi
   if (expectedStat.isSymbolicLink() || !expectedStat.isFile()) {
     throw new StudioError('32MB 이하의 일반 이미지 파일만 가져올 수 있습니다.');
   }
+  if (rejectHardlinks && expectedStat.nlink > 1) {
+    throw new StudioError('허용되지 않은 이미지 경로입니다.', 403);
+  }
   const file = await open(realPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
   try {
     const info = await file.stat();
+    if (rejectHardlinks && (!info.isFile() || info.nlink > 1)) {
+      throw new StudioError('허용되지 않은 이미지 경로입니다.', 403);
+    }
     if (!info.isFile() || info.dev !== expectedStat.dev || info.ino !== expectedStat.ino) {
       throw new StudioError('이미지 파일이 읽는 도중 변경되었습니다. 다시 시도하세요.', 409);
     }
@@ -179,7 +185,7 @@ export async function getAssetForEdit(studio: Studio, args: unknown, options: { 
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new StudioError('수정할 원본 이미지를 찾을 수 없습니다.', 404);
     throw new StudioError('허용되지 않은 이미지 경로입니다.', 403);
   }
-  const buffer = await readLocalImage(sourcePath);
+  const buffer = await readLocalImage(sourcePath, MAX_FILE_BYTES, undefined, true);
   await validateImage(buffer);
   const preview = await sharp(buffer, { limitInputPixels: MAX_PIXELS, failOn: 'error' })
     .rotate().resize({ width: 1024, height: 1024, fit: 'inside', withoutEnlargement: true }).webp({ quality: 85 }).toBuffer();

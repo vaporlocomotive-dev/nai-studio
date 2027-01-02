@@ -674,6 +674,7 @@ export async function exportStudioBackup(
 
   const allAssets = store.list<Asset>('assets');
   const exportAssets: Array<Asset & { archivePath: string; diskPath: string }> = [];
+  const expectedAssetStats = new Map<string, { dev: number; ino: number }>();
   for (const asset of allAssets) {
     if (!validProjectIds.has(asset.projectId)) continue;
     if (!includeHistoryAssets && !referencedAssetIds.has(asset.id)) continue;
@@ -686,6 +687,11 @@ export async function exportStudioBackup(
     try {
       const candidate = resolveInsideDir(store.assetsDir, `${asset.id}${ext}`);
       diskPath = await assertRealFileInsideDir(store.assetsDir, candidate);
+      const stat = await lstat(diskPath);
+      if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink > 1) {
+        throw new Error('disallowed asset file');
+      }
+      expectedAssetStats.set(asset.id, { dev: stat.dev, ino: stat.ino });
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
         warnings.push(`디스크에 없는 이미지 파일은 제외되었습니다: ${asset.filename} (${asset.id})`);
@@ -726,16 +732,36 @@ export async function exportStudioBackup(
   async function* generateEntries(): AsyncIterable<{ name: string; data: Buffer; compress?: boolean }> {
     yield { name: 'studio-backup.json', data: manifestBuf, compress: true };
     for (const asset of exportAssets) {
-      const fh = await open(asset.diskPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
+      const expected = expectedAssetStats.get(asset.id)!;
+      let fh: Awaited<ReturnType<typeof open>>;
+      try {
+        fh = await open(asset.diskPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
+      } catch {
+        throw new StudioError(`백업할 이미지 파일이 허용 범위를 벗어났습니다: ${asset.filename}`, 403);
+      }
       let data: Buffer;
       try {
         const st = await fh.stat();
-        if (!st.isFile() || st.size > MAX_ASSET_BYTES) {
-          throw new StudioError(`백업할 이미지 파일이 허용 범위를 벗어났습니다: ${asset.filename}`);
+        if (!st.isFile() || st.nlink > 1 || st.size > MAX_ASSET_BYTES) {
+          throw new StudioError(`백업할 이미지 파일이 허용 범위를 벗어났습니다: ${asset.filename}`, 403);
         }
-        data = await fh.readFile();
+        if (st.dev !== expected.dev || st.ino !== expected.ino) {
+          throw new StudioError(`백업할 이미지 파일이 읽는 도중 변경되었습니다: ${asset.filename}`, 409);
+        }
+        data = Buffer.alloc(st.size);
+        let offset = 0;
+        while (offset < data.length) {
+          const { bytesRead } = await fh.read(data, offset, data.length - offset, offset);
+          if (!bytesRead) throw new StudioError(`백업할 이미지 파일이 읽는 도중 변경되었습니다: ${asset.filename}`, 409);
+          offset += bytesRead;
+        }
+        const tail = await fh.read(Buffer.alloc(1), 0, 1, offset);
+        if (tail.bytesRead) throw new StudioError(`백업할 이미지 파일이 읽는 도중 변경되었습니다: ${asset.filename}`, 409);
+      } catch (err) {
+        if (err instanceof StudioError) throw err;
+        throw new StudioError(`백업할 이미지 파일을 읽지 못했습니다: ${asset.filename}`, 403);
       } finally {
-        await fh.close();
+        await fh.close().catch(() => {});
       }
       yield { name: asset.archivePath, data, compress: false };
     }

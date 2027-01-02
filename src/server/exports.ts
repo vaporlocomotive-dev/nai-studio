@@ -6,7 +6,7 @@ import sharp from 'sharp';
 import type { Asset, ExportOptions, ExportResult, Preset, Project } from '../shared/types.js';
 import { UUID_PATTERN, resolveInsideDir } from './path-safety.js';
 
-export interface ExportItem { asset: Asset; project: Project; preset: Preset | null; filePath: string }
+export interface ExportItem { asset: Asset; project: Project; preset: Preset | null; filePath: string; readBuffer?: () => Promise<Buffer> }
 
 /** Reject names instead of silently changing a user-visible asset name. */
 export function validateExportName(name: string, label = '파일 이름'): string {
@@ -65,7 +65,8 @@ export async function createExport(items: ExportItem[], options: ExportOptions, 
     let totalBytes = 0;
     for (const item of planned) {
       // Buffer input avoids libvips retaining a source file handle on Windows.
-      let pipeline = sharp(await readFile(item.filePath), { limitInputPixels: 64 * 1024 * 1024, failOn: 'error' }).rotate();
+      const source = item.readBuffer ? await item.readBuffer() : await readFile(item.filePath);
+      let pipeline = sharp(source, { limitInputPixels: 64 * 1024 * 1024, failOn: 'error' }).rotate();
       if (maxSide) pipeline = pipeline.resize({ width: maxSide, height: maxSide, fit: 'inside', withoutEnlargement: true });
       const buffer = await pipeline.webp({ quality, alphaQuality: 100 }).toBuffer();
       totalBytes += buffer.length;

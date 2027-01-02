@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { closeSync, constants as fsConstants, lstatSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, constants as fsConstants, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import type { UpdateCheckResult } from '../shared/types.js';
 import { assertNoSymlinkInSubpathSync, resolveInsideDir } from './path-safety.js';
@@ -265,8 +265,15 @@ export function applyUpdateZipBuffer(zipBuffer: Buffer, rootDir: string): number
     try {
       const info = lstatSync(dest);
       if (!info.isSymbolicLink() && info.isFile()) {
+        if (info.nlink > 1) {
+          throw new Error('하드링크 경로에는 업데이트 파일을 쓸 수 없습니다.');
+        }
         const fd = openSync(dest, readFlags);
         try {
+          const opened = fstatSync(fd);
+          if (!opened.isFile() || opened.nlink > 1) {
+            throw new Error('하드링크 경로에는 업데이트 파일을 쓸 수 없습니다.');
+          }
           backups.push({ dest, existed: true, data: readFileSync(fd) });
         } finally {
           closeSync(fd);
@@ -280,7 +287,7 @@ export function applyUpdateZipBuffer(zipBuffer: Buffer, rootDir: string): number
     }
   }
   const touched: Array<{ dest: string; existed: boolean; data?: Buffer }> = [];
-  const writeFlags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | (fsConstants.O_NOFOLLOW ?? 0);
+  const writeFlags = fsConstants.O_WRONLY | fsConstants.O_CREAT | (fsConstants.O_NOFOLLOW ?? 0);
   try {
     for (let index = 0; index < prepared.length; index++) {
       const { dest, data } = prepared[index]!;
@@ -289,8 +296,13 @@ export function applyUpdateZipBuffer(zipBuffer: Buffer, rootDir: string): number
       mkdirSync(path.dirname(dest), { recursive: true });
       assertNoSymlinkInSubpathSync(rootDir, dest);
       const fd = openSync(dest, writeFlags, 0o666);
-      touched.push(backup);
       try {
+        const opened = fstatSync(fd);
+        if (!opened.isFile() || opened.nlink > 1) {
+          throw new Error('하드링크 경로에는 업데이트 파일을 쓸 수 없습니다.');
+        }
+        touched.push(backup);
+        ftruncateSync(fd, 0);
         writeFileSync(fd, data);
       } finally {
         closeSync(fd);
@@ -304,6 +316,9 @@ export function applyUpdateZipBuffer(zipBuffer: Buffer, rootDir: string): number
         if (entry.existed && entry.data !== undefined) {
           const fd = openSync(entry.dest, writeFlags, 0o666);
           try {
+            const opened = fstatSync(fd);
+            if (!opened.isFile() || opened.nlink > 1) continue;
+            ftruncateSync(fd, 0);
             writeFileSync(fd, entry.data);
           } finally {
             closeSync(fd);

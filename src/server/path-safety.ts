@@ -48,7 +48,7 @@ export async function assertRealFileInsideDir(baseDir: string, targetPath: strin
     throw new Error('허용된 디렉터리 범위를 벗어난 경로입니다.');
   }
   const info = await lstat(targetPath);
-  if (info.isSymbolicLink() || !info.isFile()) {
+  if (info.isSymbolicLink() || !info.isFile() || info.nlink > 1) {
     throw new Error('허용되지 않은 파일 형식입니다.');
   }
   const realBase = await realpath(baseDir);
